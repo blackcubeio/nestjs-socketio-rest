@@ -1,0 +1,303 @@
+import { HttpException, HttpStatus, Inject, Injectable, Logger, OnApplicationBootstrap, type ParamData, RequestMethod } from '@nestjs/common';
+import { HTTP_CODE_METADATA, METHOD_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
+import { RouteParamtypes } from '@nestjs/common/internal';
+import { DiscoveryService, ExternalContextCreator, MetadataScanner, Reflector } from '@nestjs/core';
+import type { Socket } from 'socket.io';
+import { SOCKET_IO_ENABLE_KEY } from './socket-io-enable.decorator';
+import { type ISocketIORestOptions, type ISocketIORestResponse, SOCKET_IO_REST_OPTIONS } from './socket-io-rest.interfaces';
+
+/** The verb of a channel: the HTTP method of its route, in lowercase. */
+type Verb = 'get' | 'post' | 'put' | 'patch' | 'delete';
+
+/** The verb of a channel, by the method of its REST route — the others (`ALL`, `HEAD`…) are not carried. */
+const VERB_OF_METHOD: Partial<Record<RequestMethod, Verb>> = {
+    [RequestMethod.GET]: 'get',
+    [RequestMethod.POST]: 'post',
+    [RequestMethod.PUT]: 'put',
+    [RequestMethod.PATCH]: 'patch',
+    [RequestMethod.DELETE]: 'delete',
+};
+
+/** The request a REST route reads, made of a socket message: its method and its path as REST receives them (the prefix
+ * included), the headers of the socket, the path parameters, the rest as the query (GET, DELETE) or the body; `user`,
+ * free for a guard to attach the account to. */
+interface IRestSocketRequest {
+    method: string;
+    path: string;
+    headers: Record<string, string | undefined>;
+    params: Record<string, string>;
+    query: Record<string, unknown>;
+    body: Record<string, unknown>;
+    user?: unknown;
+}
+
+/** The response a REST route writes its headers on (`@Res({ passthrough: true })`): the pagination, the `Location`. */
+class RestSocketResponse {
+    public readonly headers: Record<string, string> = {};
+
+    public setHeader(name: string, value: string | number): this {
+        this.headers[name] = String(value);
+
+        return this;
+    }
+}
+
+/** A REST route served on the socket: its channel, its path, its path parameters, its status, its call through Nest. */
+interface IRestSocketRoute {
+    channel: string;
+    verb: Verb;
+    path: string;
+    names: string[];
+    statusCode: number;
+    handler: (request: IRestSocketRequest, response: RestSocketResponse) => Promise<unknown>;
+}
+
+/** What each argument of a REST route reads in the request made of the message — `MapInputToRest`. A route reading
+ * anything else (a file) is never `@SocketIOEnable()`. */
+const PARAMS_FACTORY = {
+    exchangeKeyForValue(type: number, data: ParamData | undefined, [request, response]: [IRestSocketRequest, RestSocketResponse]): unknown {
+        const key = typeof data === 'string' ? data : null;
+        let value: unknown;
+
+        if (type === RouteParamtypes.REQUEST) {
+            value = request;
+        } else if (type === RouteParamtypes.RESPONSE) {
+            value = response;
+        } else if (type === RouteParamtypes.BODY) {
+            value = key === null ? request.body : request.body[key];
+        } else if (type === RouteParamtypes.QUERY) {
+            value = key === null ? request.query : request.query[key];
+        } else if (type === RouteParamtypes.PARAM) {
+            value = key === null ? request.params : request.params[key];
+        } else if (type === RouteParamtypes.HEADERS) {
+            value = key === null ? request.headers : request.headers[key.toLowerCase()];
+        }
+
+        return value;
+    },
+};
+
+/** The answer of a message that failed, when the application gives none: the status and the response of an
+ * `HttpException`, as Nest answers it on REST; 500 otherwise. */
+function defaultErrorOf(error: unknown): ISocketIORestResponse {
+    let answer: ISocketIORestResponse;
+
+    if (error instanceof HttpException) {
+        const response = error.getResponse();
+
+        answer = {
+            statusCode: error.getStatus(),
+            headers: { 'content-type': 'application/json' },
+            body: typeof response === 'string' ? { statusCode: error.getStatus(), message: response } : response,
+        };
+    } else {
+        answer = {
+            statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+            headers: { 'content-type': 'application/json' },
+            body: { statusCode: HttpStatus.INTERNAL_SERVER_ERROR, message: 'Internal server error' },
+        };
+    }
+
+    return answer;
+}
+
+/** The segments of a path as Nest declares it — a string or a list of them —, without their `/`. */
+function segmentsOf(declared: string | string[] | undefined): string[] {
+    return (Array.isArray(declared) === true ? declared as string[] : [(declared as string | undefined) ?? '']).map((segment) => {
+        return segment.replace(/^\/+|\/+$/g, '');
+    });
+}
+
+/**
+ * THE REST ROUTES ON THE SOCKET — every route marked `@SocketIOEnable()` (its controller or itself) answers its channel
+ * `verb:/path`: THE SAME METHOD of the REST controller, through Nest (`ExternalContextCreator`) — its guards (the
+ * headers of the socket, `headersOf`), its pipes (the global ones included), its interceptors —, its answer in the ack
+ * as `{ statusCode, headers, body }`, its failure as `errorOf` says. A route declared on several paths answers each of
+ * their channels; two routes on the same channel, the application does not start.
+ *
+ * The channels are bound on each socket by the gateway of the application (`serve`, at its connection), ONE listener
+ * per channel (`socket.on`): they go through the middlewares of the socket (`socket.use`) — `onAny` would not.
+ */
+@Injectable()
+export class RestSocketBridge implements OnApplicationBootstrap {
+    private readonly logger = new Logger(RestSocketBridge.name);
+    private routes: IRestSocketRoute[] = [];
+
+    constructor(
+        private readonly discoveryService: DiscoveryService,
+        private readonly metadataScanner: MetadataScanner,
+        private readonly reflector: Reflector,
+        private readonly externalContextCreator: ExternalContextCreator,
+        @Inject(SOCKET_IO_REST_OPTIONS) private readonly options: ISocketIORestOptions,
+    ) {
+    }
+
+    /** The channels served, in the order of their controllers. */
+    get channels(): string[] {
+        return this.routes.map((route) => {
+            return route.channel;
+        });
+    }
+
+    /** The routes read once the application is assembled — its global pipes and guards set. Two routes on the same
+     * channel: the application does not start. */
+    onApplicationBootstrap(): void {
+        const routes: IRestSocketRoute[] = [];
+
+        for (const wrapper of this.discoveryService.getControllers(this.options.include === undefined ? {} : { include: this.options.include })) {
+            const instance = wrapper.instance as Record<string, unknown> | undefined;
+
+            if (instance !== undefined && wrapper.metatype !== null) {
+                for (const methodName of this.metadataScanner.getAllMethodNames(Object.getPrototypeOf(instance))) {
+                    if (this.isEnabled(wrapper.metatype, instance[methodName]) === true) {
+                        routes.push(...this.routesOf(instance, wrapper.metatype, methodName));
+                    }
+                }
+            }
+        }
+
+        const channels = routes.map((route) => {
+            return route.channel;
+        });
+        const twice = channels.filter((channel, index) => {
+            return channels.indexOf(channel) !== index;
+        });
+
+        if (twice.length > 0) {
+            throw new Error(`RestSocketBridge: channels declared twice: ${twice.join(', ')}`);
+        }
+
+        this.routes = routes;
+        this.logger.log(`${routes.length} channels served: ${channels.join(', ')}`);
+    }
+
+    /** The channels of the routes bound on a socket just connected. */
+    serve(socket: Socket): void {
+        for (const route of this.routes) {
+            socket.on(route.channel, (message: unknown, ack: unknown) => {
+                void this.answer(route, socket, typeof message === 'function' ? undefined : message, typeof message === 'function' ? message : ack);
+            });
+        }
+    }
+
+    /** A message of a channel answered in its ack. */
+    private async answer(route: IRestSocketRoute, socket: Socket, message: unknown, ack: unknown): Promise<void> {
+        const response = await this.responseOf(route, socket, message);
+
+        if (typeof ack === 'function') {
+            ack(response);
+        }
+    }
+
+    /** The REST method called with the request made of the message; its answer — `MapOutputToSocketIO` —, or the
+     * answer of its failure. */
+    private async responseOf(route: IRestSocketRoute, socket: Socket, message: unknown): Promise<ISocketIORestResponse> {
+        const request = this.requestOf(route, socket, message);
+        const response = new RestSocketResponse();
+        let answer: ISocketIORestResponse;
+
+        try {
+            const body = await route.handler(request, response);
+
+            answer = { statusCode: route.statusCode, headers: response.headers, body };
+        } catch (error: unknown) {
+            answer = (this.options.errorOf ?? defaultErrorOf)(error, route.channel);
+
+            if (answer.statusCode >= HttpStatus.INTERNAL_SERVER_ERROR) {
+                this.logger.error(`${route.channel} → ${answer.statusCode}`, error instanceof Error ? error.stack : String(error));
+            }
+        }
+
+        return answer;
+    }
+
+    /** The message as REST would have received it: its path parameters taken out (a parameter of the wrong form is an
+     * empty one) and put in its path, the rest the query of a GET or a DELETE, the body otherwise. */
+    private requestOf(route: IRestSocketRoute, socket: Socket, message: unknown): IRestSocketRequest {
+        const rest: Record<string, unknown> = { ...(typeof message === 'object' && message !== null ? message : {}) };
+        const params: Record<string, string> = {};
+        const headers: Record<string, string | undefined> = {};
+        const isQuery = route.verb === 'get' || route.verb === 'delete';
+
+        for (const name of route.names) {
+            const value = rest[name];
+
+            params[name] = typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+            delete rest[name];
+        }
+
+        for (const [name, value] of Object.entries(this.options.headersOf?.(socket) ?? {})) {
+            headers[name.toLowerCase()] = value;
+        }
+
+        return {
+            method: route.verb.toUpperCase(),
+            path: `${this.options.prefix ?? ''}${route.path.replace(/:(\w+)/g, (_match: string, name: string) => {
+                return encodeURIComponent(params[name] ?? '');
+            })}`,
+            headers,
+            params,
+            query: isQuery === true ? rest : {},
+            body: isQuery === true ? {} : rest,
+        };
+    }
+
+    /** The routes of a method of a controller — one per path it is declared on; none when the method is not a route, or
+     * a route of a verb the socket does not carry. */
+    private routesOf(instance: Record<string, unknown>, controller: Function, methodName: string): IRestSocketRoute[] {
+        const method = instance[methodName];
+        const requestMethod = typeof method === 'function' ? this.reflector.get<RequestMethod | undefined>(METHOD_METADATA, method) : undefined;
+        const verb = requestMethod === undefined ? undefined : VERB_OF_METHOD[requestMethod];
+        let routes: IRestSocketRoute[] = [];
+
+        if (typeof method === 'function' && requestMethod !== undefined && verb !== undefined) {
+            const statusCode = this.reflector.get<number | undefined>(HTTP_CODE_METADATA, method) ?? (requestMethod === RequestMethod.POST ? HttpStatus.CREATED : HttpStatus.OK);
+            const handler = this.externalContextCreator.create(
+                instance,
+                method as (...args: unknown[]) => unknown,
+                methodName,
+                ROUTE_ARGS_METADATA,
+                PARAMS_FACTORY,
+                undefined,
+                undefined,
+                { guards: true, interceptors: true, filters: false },
+                'http',
+            ) as IRestSocketRoute['handler'];
+
+            routes = this.pathsOf(controller, method).map((path) => {
+                return {
+                    channel: `${verb}:${path}`,
+                    verb,
+                    path,
+                    names: [...path.matchAll(/:(\w+)/g)].map((match) => {
+                        return match[1];
+                    }),
+                    statusCode,
+                    handler,
+                };
+            });
+        }
+
+        return routes;
+    }
+
+    /** The paths of a route (`/items/:id`): its controller's paths by its own. */
+    private pathsOf(controller: Function, method: Function): string[] {
+        const prefixes = segmentsOf(this.reflector.get<string | string[] | undefined>(PATH_METADATA, controller));
+        const suffixes = segmentsOf(this.reflector.get<string | string[] | undefined>(PATH_METADATA, method));
+
+        return prefixes.flatMap((prefix) => {
+            return suffixes.map((suffix) => {
+                return `/${[prefix, suffix].filter((segment) => {
+                    return segment !== '';
+                }).join('/')}`;
+            });
+        });
+    }
+
+    /** `@SocketIOEnable()` on the controller or on the method. */
+    private isEnabled(controller: Function, method: unknown): boolean {
+        return this.reflector.get<boolean | undefined>(SOCKET_IO_ENABLE_KEY, controller) === true
+            || (typeof method === 'function' && this.reflector.get<boolean | undefined>(SOCKET_IO_ENABLE_KEY, method) === true);
+    }
+}
