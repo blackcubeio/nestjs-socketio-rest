@@ -20,6 +20,7 @@ import {
     Res,
     type Type,
     UnauthorizedException,
+    UseGuards,
     ValidationPipe,
 } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
@@ -55,19 +56,50 @@ class ItemCreation {
     name!: string;
 }
 
+/** The guards a request went through, in their order — what the guards of a route prove. */
+interface ITrailed {
+    trail?: string[];
+}
+
 /** A global guard, as on REST: the token in `Authorization`, the account attached to the request. */
 @Injectable()
 class TokenGuard implements CanActivate {
     canActivate(context: ExecutionContext): boolean {
-        const request = context.switchToHttp().getRequest<{ headers: Record<string, string | undefined>; user?: unknown }>();
+        const request = context.switchToHttp().getRequest<ITrailed & { headers: Record<string, string | undefined>; user?: unknown }>();
 
         if (request.headers.authorization !== `Bearer ${TOKEN}`) {
             throw new UnauthorizedException('Invalid token.');
         }
 
         request.user = { id: 'account-1' };
+        request.trail = ['token'];
 
         return true;
+    }
+}
+
+/** A guard of a controller (`@UseGuards`), resolved from its module: it reads what the global guard attached — it runs
+ * after it, as on REST — and lets through. */
+@Injectable()
+class OwnerGuard implements CanActivate {
+    canActivate(context: ExecutionContext): boolean {
+        const request = context.switchToHttp().getRequest<ITrailed & { user?: { id: string } }>();
+
+        request.trail = [...(request.trail ?? []), `owner:${request.user?.id ?? 'nobody'}`];
+
+        return true;
+    }
+}
+
+/** A guard of a method: it refuses by a `false` — the 403 of REST — every id but `admin`. */
+@Injectable()
+class AdminGuard implements CanActivate {
+    canActivate(context: ExecutionContext): boolean {
+        const request = context.switchToHttp().getRequest<ITrailed & { params: Record<string, string> }>();
+
+        request.trail = [...(request.trail ?? []), 'admin'];
+
+        return request.params.id === 'admin';
     }
 }
 
@@ -120,6 +152,23 @@ class KindsController {
     @Get('hidden')
     hidden(): unknown {
         return { hidden: true };
+    }
+}
+
+/** Guarded on the controller and on one method (`@UseGuards`): the guards of REST, in its order. */
+@SocketIOEnable()
+@UseGuards(OwnerGuard)
+@Controller('owned')
+class OwnedController {
+    @Get()
+    list(@Req() request: ITrailed): unknown {
+        return { trail: request.trail };
+    }
+
+    @Get(':id')
+    @UseGuards(AdminGuard)
+    get(@Param('id') id: string, @Req() request: ITrailed): unknown {
+        return { id, trail: request.trail };
     }
 }
 
@@ -182,7 +231,7 @@ describe('RestSocketBridge', () => {
     let url: string;
 
     beforeAll(async () => {
-        ({ app, url } = await start(OPTIONS, [ItemsController, KindsController]));
+        ({ app, url } = await start(OPTIONS, [ItemsController, KindsController, OwnedController]));
         socket = await connect(url, TOKEN);
     });
 
@@ -198,6 +247,8 @@ describe('RestSocketBridge', () => {
             'get:/dogs',
             'get:/items',
             'get:/items/:id',
+            'get:/owned',
+            'get:/owned/:id',
             'post:/items',
         ]);
     });
@@ -247,6 +298,18 @@ describe('RestSocketBridge', () => {
         } finally {
             stranger.close();
         }
+    });
+
+    it('runs the guards of the controller and of the method (@UseGuards) after the global one, in the order of REST', async () => {
+        expect((await ask(socket, 'get:/owned')).body).toEqual({ trail: ['token', 'owner:account-1'] });
+        expect((await ask(socket, 'get:/owned/:id', { id: 'admin' })).body).toEqual({ id: 'admin', trail: ['token', 'owner:account-1', 'admin'] });
+    });
+
+    it('answers the 403 of REST when a guard of the route says no', async () => {
+        const response = await ask(socket, 'get:/owned/:id', { id: 'x' });
+
+        expect(response.statusCode).toBe(403);
+        expect(response.body).toMatchObject({ statusCode: 403, message: 'Forbidden resource' });
     });
 
     it('answers a failure as the application says (errorOf)', async () => {

@@ -1,6 +1,6 @@
 {
     "name": "@blackcube/nestjs-socketio-rest",
-    "version": "1.0.0-rc1",
+    "version": "1.0.0-rc2",
     "description": "Blackcube NestJS bridge: the REST routes marked @SocketIOEnable() served on Socket.IO by the same controller methods",
     "author": "Philippe Gaultier <philippe@blackcube.io>",
     "license": "BSD-3-Clause",
