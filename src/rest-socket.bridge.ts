@@ -1,7 +1,10 @@
-import { HttpException, HttpStatus, Inject, Injectable, Logger, OnApplicationBootstrap, type ParamData, RequestMethod } from '@nestjs/common';
-import { HTTP_CODE_METADATA, METHOD_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
+import { type CanActivate, ForbiddenException, HttpException, HttpStatus, Inject, Injectable, Logger, OnApplicationBootstrap, type ParamData, RequestMethod } from '@nestjs/common';
+import { GUARDS_METADATA, HTTP_CODE_METADATA, METHOD_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { RouteParamtypes } from '@nestjs/common/internal';
-import { DiscoveryService, ExternalContextCreator, MetadataScanner, Reflector } from '@nestjs/core';
+import { ApplicationConfig, DiscoveryService, ExternalContextCreator, MetadataScanner, Reflector } from '@nestjs/core';
+import { FORBIDDEN_MESSAGE } from '@nestjs/core/guards/constants';
+import { GuardsConsumer } from '@nestjs/core/guards/guards-consumer';
+import type { InstanceWrapper } from '@nestjs/core/injector/instance-wrapper';
 import type { Socket } from 'socket.io';
 import { SOCKET_IO_ENABLE_KEY } from './socket-io-enable.decorator';
 import { type ISocketIORestOptions, type ISocketIORestResponse, SOCKET_IO_REST_OPTIONS } from './socket-io-rest.interfaces';
@@ -42,13 +45,18 @@ class RestSocketResponse {
     }
 }
 
-/** A REST route served on the socket: its channel, its path, its path parameters, its status, its call through Nest. */
+/** A REST route served on the socket: its channel, its path, its path parameters, its status, its guards — the global
+ * ones, the controller's, the method's, in that order — with the controller and the method their context names, and
+ * its call through Nest. */
 interface IRestSocketRoute {
     channel: string;
     verb: Verb;
     path: string;
     names: string[];
     statusCode: number;
+    guards: CanActivate[];
+    instance: object;
+    method: (...args: unknown[]) => unknown;
     handler: (request: IRestSocketRequest, response: RestSocketResponse) => Promise<unknown>;
 }
 
@@ -110,10 +118,17 @@ function segmentsOf(declared: string | string[] | undefined): string[] {
 
 /**
  * THE REST ROUTES ON THE SOCKET — every route marked `@SocketIOEnable()` (its controller or itself) answers its channel
- * `verb:/path`: THE SAME METHOD of the REST controller, through Nest (`ExternalContextCreator`) — its guards (the
- * headers of the socket, `headersOf`), its pipes (the global ones included), its interceptors —, its answer in the ack
- * as `{ statusCode, headers, body }`, its failure as `errorOf` says. A route declared on several paths answers each of
+ * `verb:/path`: THE SAME METHOD of the REST controller, through Nest — its guards, the global ones and those of
+ * `@UseGuards` on the controller and on the method, in the order of REST, reading the headers of the socket
+ * (`headersOf`); its global pipes and interceptors (`ExternalContextCreator`) —, its answer in the ack as
+ * `{ statusCode, headers, body }`, its failure as `errorOf` says. A route declared on several paths answers each of
  * their channels; two routes on the same channel, the application does not start.
+ *
+ * The guards are run by the bridge itself (`GuardsConsumer`, the consumer of REST): `ExternalContextCreator` resolves
+ * the enhancers of a PROVIDER only — for a controller it finds no module (`getContextModuleKey` and `getHostModuleKey`
+ * both look among the providers) and drops the guards of `@UseGuards` without a word. The bridge resolves them from the
+ * module of the controller, where Nest instantiated them, after the global ones of `ApplicationConfig`. A `@UsePipes`
+ * or a `@UseInterceptors` on a controller is not carried, for the same reason.
  *
  * The channels are bound on each socket by the gateway of the application (`serve`, at its connection), ONE listener
  * per channel (`socket.on`): they go through the middlewares of the socket (`socket.use`) — `onAny` would not.
@@ -121,6 +136,7 @@ function segmentsOf(declared: string | string[] | undefined): string[] {
 @Injectable()
 export class RestSocketBridge implements OnApplicationBootstrap {
     private readonly logger = new Logger(RestSocketBridge.name);
+    private readonly guardsConsumer = new GuardsConsumer();
     private routes: IRestSocketRoute[] = [];
 
     constructor(
@@ -128,6 +144,7 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         private readonly metadataScanner: MetadataScanner,
         private readonly reflector: Reflector,
         private readonly externalContextCreator: ExternalContextCreator,
+        private readonly applicationConfig: ApplicationConfig,
         @Inject(SOCKET_IO_REST_OPTIONS) private readonly options: ISocketIORestOptions,
     ) {
     }
@@ -150,7 +167,7 @@ export class RestSocketBridge implements OnApplicationBootstrap {
             if (instance !== undefined && wrapper.metatype !== null) {
                 for (const methodName of this.metadataScanner.getAllMethodNames(Object.getPrototypeOf(instance))) {
                     if (this.isEnabled(wrapper.metatype, instance[methodName]) === true) {
-                        routes.push(...this.routesOf(instance, wrapper.metatype, methodName));
+                        routes.push(...this.routesOf(wrapper, instance, wrapper.metatype, methodName));
                     }
                 }
             }
@@ -189,14 +206,16 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         }
     }
 
-    /** The REST method called with the request made of the message; its answer — `MapOutputToSocketIO` —, or the
-     * answer of its failure. */
+    /** The REST method called with the request made of the message, once its guards let it through; its answer —
+     * `MapOutputToSocketIO` —, or the answer of its failure. */
     private async responseOf(route: IRestSocketRoute, socket: Socket, message: unknown): Promise<ISocketIORestResponse> {
         const request = this.requestOf(route, socket, message);
         const response = new RestSocketResponse();
         let answer: ISocketIORestResponse;
 
         try {
+            await this.activate(route, request, response);
+
             const body = await route.handler(request, response);
 
             answer = { statusCode: route.statusCode, headers: response.headers, body };
@@ -209,6 +228,16 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         }
 
         return answer;
+    }
+
+    /** The guards of the route, as REST runs them (`GuardsConsumer`, the context of the request and the response): the
+     * first to refuse answers — by its own exception, or by the 403 of a `false`. */
+    private async activate(route: IRestSocketRoute, request: IRestSocketRequest, response: RestSocketResponse): Promise<void> {
+        const activated = await this.guardsConsumer.tryActivate(route.guards, [request, response], route.instance, route.method, 'http');
+
+        if (activated === false) {
+            throw new ForbiddenException(FORBIDDEN_MESSAGE);
+        }
     }
 
     /** The message as REST would have received it: its path parameters taken out (a parameter of the wrong form is an
@@ -243,8 +272,9 @@ export class RestSocketBridge implements OnApplicationBootstrap {
     }
 
     /** The routes of a method of a controller — one per path it is declared on; none when the method is not a route, or
-     * a route of a verb the socket does not carry. */
-    private routesOf(instance: Record<string, unknown>, controller: Function, methodName: string): IRestSocketRoute[] {
+     * a route of a verb the socket does not carry. The call through Nest is made WITHOUT its guards: the bridge runs
+     * them itself (`activate`), the controller's and the method's included. */
+    private routesOf(wrapper: InstanceWrapper, instance: Record<string, unknown>, controller: Function, methodName: string): IRestSocketRoute[] {
         const method = instance[methodName];
         const requestMethod = typeof method === 'function' ? this.reflector.get<RequestMethod | undefined>(METHOD_METADATA, method) : undefined;
         const verb = requestMethod === undefined ? undefined : VERB_OF_METHOD[requestMethod];
@@ -252,6 +282,7 @@ export class RestSocketBridge implements OnApplicationBootstrap {
 
         if (typeof method === 'function' && requestMethod !== undefined && verb !== undefined) {
             const statusCode = this.reflector.get<number | undefined>(HTTP_CODE_METADATA, method) ?? (requestMethod === RequestMethod.POST ? HttpStatus.CREATED : HttpStatus.OK);
+            const guards = this.guardsOf(wrapper, controller, method);
             const handler = this.externalContextCreator.create(
                 instance,
                 method as (...args: unknown[]) => unknown,
@@ -260,7 +291,7 @@ export class RestSocketBridge implements OnApplicationBootstrap {
                 PARAMS_FACTORY,
                 undefined,
                 undefined,
-                { guards: true, interceptors: true, filters: false },
+                { guards: false, interceptors: true, filters: false },
                 'http',
             ) as IRestSocketRoute['handler'];
 
@@ -273,12 +304,47 @@ export class RestSocketBridge implements OnApplicationBootstrap {
                         return match[1];
                     }),
                     statusCode,
+                    guards,
+                    instance,
+                    method: method as (...args: unknown[]) => unknown,
                     handler,
                 };
             });
         }
 
         return routes;
+    }
+
+    /** The guards of a route, in the order REST runs them (`GuardsContextCreator`): the global ones, the controller's,
+     * the method's. */
+    private guardsOf(wrapper: InstanceWrapper, controller: Function, method: Function): CanActivate[] {
+        return [
+            ...this.applicationConfig.getGlobalGuards(),
+            ...this.declaredGuardsOf(wrapper, controller),
+            ...this.declaredGuardsOf(wrapper, method),
+        ];
+    }
+
+    /** The guards `@UseGuards` declares on a controller or on a method: an instance as it is, a class by its instance in
+     * the module of the controller, where Nest instantiated it — absent, the application does not start. */
+    private declaredGuardsOf(wrapper: InstanceWrapper, target: Function): CanActivate[] {
+        const declared = this.reflector.get<(CanActivate | Function)[] | undefined>(GUARDS_METADATA, target) ?? [];
+
+        return declared.map((guard) => {
+            let instance: CanActivate | undefined;
+
+            if (typeof guard === 'function') {
+                instance = wrapper.host?.injectables.get(guard)?.instance as CanActivate | undefined;
+            } else {
+                instance = guard;
+            }
+
+            if (instance === undefined) {
+                throw new Error(`RestSocketBridge: guard ${typeof guard === 'function' ? guard.name : String(guard)} of ${target.name} not found in the module of its controller`);
+            }
+
+            return instance;
+        });
     }
 
     /** The paths of a route (`/items/:id`): its controller's paths by its own. */

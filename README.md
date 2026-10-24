@@ -77,7 +77,10 @@ export class ApiWsModule {}
 | `headersOf(socket)` | the headers of the request made of a message — read by the guards as on REST |
 | `errorOf(error, channel)` | the answer of a failure — by default the status and the response of an `HttpException`, 500 otherwise |
 
-Global pipes and guards set in `main.ts` apply: the routes are read at `onApplicationBootstrap`.
+The guards run as on REST, in the order of REST: the global ones (`main.ts`, `APP_GUARD`), then the controller's and
+the method's (`@UseGuards`), resolved from the module of the controller. The pipes and the interceptors carried are the
+global ones (`main.ts`, `APP_PIPE`, `APP_INTERCEPTOR`): a `@UsePipes` or a `@UseInterceptors` on a controller is not.
+The routes are read at `onApplicationBootstrap`.
 
 ## The protocol
 
