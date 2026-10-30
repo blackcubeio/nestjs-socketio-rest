@@ -7,7 +7,7 @@ import { GuardsConsumer } from '@nestjs/core/guards/guards-consumer';
 import type { InstanceWrapper } from '@nestjs/core/injector/instance-wrapper';
 import type { Socket } from 'socket.io';
 import { SOCKET_IO_ENABLE_KEY } from './socket-io-enable.decorator';
-import { type ISocketIORestOptions, type ISocketIORestResponse, SOCKET_IO_REST_OPTIONS } from './socket-io-rest.interfaces';
+import { type ISocketIORestOptions, type ISocketIORestResponse, SOCKET_BEARER_FIELD, SOCKET_IO_REST_OPTIONS } from './socket-io-rest.interfaces';
 
 /** The verb of a channel: the HTTP method of its route, in lowercase. */
 type Verb = 'get' | 'post' | 'put' | 'patch' | 'delete';
@@ -247,6 +247,10 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         const params: Record<string, string> = {};
         const headers: Record<string, string | undefined> = {};
         const isQuery = route.verb === 'get' || route.verb === 'delete';
+
+        // A reserved field a gateway may have read from the packet to adopt a freshly refreshed token: kept out of the
+        // query and the body, it is not a REST parameter.
+        delete rest[SOCKET_BEARER_FIELD];
 
         for (const name of route.names) {
             const value = rest[name];

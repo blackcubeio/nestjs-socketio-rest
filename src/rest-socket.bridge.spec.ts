@@ -34,6 +34,7 @@ import { io, type Socket as ClientSocket } from 'socket.io-client';
 import { RestSocketBridge } from './rest-socket.bridge';
 import { SocketIOEnable } from './socket-io-enable.decorator';
 import type { ISocketIORestOptions, ISocketIORestResponse } from './socket-io-rest.interfaces';
+import { SOCKET_BEARER_FIELD } from './socket-io-rest.interfaces';
 import { SocketIORestModule } from './socket-io-rest.module';
 
 /**
@@ -284,6 +285,13 @@ describe('RestSocketBridge', () => {
 
     it('answers the status the route declares (@HttpCode)', async () => {
         expect((await ask(socket, 'delete:/items/:id', { id: 'a' })).statusCode).toBe(204);
+    });
+
+    it('takes the reserved bearer field out of the message — it reaches neither the body (the strict pipe would refuse it) nor the query', async () => {
+        // POST: the body goes through whitelist: true, forbidNonWhitelisted: true — were the field still there, it is a 400.
+        expect((await ask(socket, 'post:/items', { name: 'x', [SOCKET_BEARER_FIELD]: 'fresh' })).statusCode).toBe(201);
+        // GET: the rest is the query — the reserved field must not surface there either.
+        expect((await ask(socket, 'get:/items', { page: '2', [SOCKET_BEARER_FIELD]: 'fresh' })).body).toEqual({ query: { page: '2' } });
     });
 
     it('binds no listener for a route nobody marked: no ack', async () => {
