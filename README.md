@@ -48,38 +48,46 @@ The application marks the provider that holds its access tokens with `@SocketIOB
 the package does the rest, the same way on REST and on the socket.
 
 ```typescript
-import { type ISocketIOBearer, SocketIOBearer, SocketIOBearerController, SocketIOBearerGuard, refreshCookie } from '@blackcube/nestjs-socketio-rest';
+import { type ISocketIOBearer, SocketIOBearer, SocketIOBearerController, SocketIOBearerGuard, SocketIOBearerPublic, refreshCookie } from '@blackcube/nestjs-socketio-rest';
 
 @SocketIOBearer()
 @Injectable()
 export class SocketTokens implements ISocketIOBearer<IUserIdentity> {
     constructor(private readonly tokensService: TokensService) {}
 
-    verify(accessToken: string): IUserIdentity | null { /* signature, expiry */ }
-    refresh(refreshToken: string): string | null { /* a new access token */ }
+    async verify(accessToken: string): Promise<IUserIdentity | null> { /* signature, expiry, account */ }
+    async refresh(refreshToken: string): Promise<string | null> { /* a new access token */ }
 }
 
-@UseGuards(SocketIOBearerGuard)          // per controller: as APP_GUARD it would guard the login too (docs/bearer.md)
 @SocketIOEnable()
 @Controller('items')
 export class ItemsController { /* request.user is the identity verify gave */ }
 
+@Controller('auth')
+export class AuthController {
+    @SocketIOBearerPublic()              // open behind the global guard
+    @Post('login')
+    login(/* … */) { /* sets refreshCookie(…), answers { token } */ }
+}
+
 @Module({
-    controllers: [ItemsController, SocketIOBearerController],   // POST /auth/refresh, POST /auth/logout
-    providers: [SocketTokens],
+    controllers: [ItemsController, AuthController, SocketIOBearerController],   // POST /auth/refresh, POST /auth/logout
+    providers: [SocketTokens, { provide: APP_GUARD, useClass: SocketIOBearerGuard }],
 })
 export class ApiRestModule {}
 ```
 
 | | |
 |---|---|
-| `SocketIOBearerGuard` | the `Authorization: Bearer` of a request checked by `verify`, its identity put on it (`request.user`); otherwise `401 { message: "Unauthorized", statusCode: 401 }`; the routes of `SocketIOBearerController` stay public, even with the guard as `APP_GUARD` |
+| `verify`, `refresh` | synchronous or returning a Promise: both are awaited; a throw or a rejection is a refusal |
+| `SocketIOBearerGuard` | the `Authorization: Bearer` of a request checked by `verify`, its identity put on it (`request.user`); otherwise `401 { message: "Unauthorized", statusCode: 401 }`; as `APP_GUARD` or `@UseGuards` per controller |
+| `@SocketIOBearerPublic()` | on a method or a controller: the guard lets it through unchecked; `SocketIOBearerController` carries it |
 | `POST /auth/refresh` | reads the httpOnly cookie `refreshToken` (no `cookie-parser` needed), answers `{ token }` made by `refresh`; without the cookie `401 no_refresh`, refused `401 invalid_refresh` |
 | `POST /auth/logout` | clears the cookie, answers `{ ok: true }` |
 | `refreshCookie(refreshToken, expiresAt)` | the `Set-Cookie` the login of the application sets: httpOnly, `SameSite=None`, `Secure`, on `/`, expiring with the token |
 
-On the socket, the gateway admits a socket by `admit` (the token of its handshake checked by `verify`, its identity in
-`socket.data.user`); each message presents that token as `Authorization: Bearer`, and the refreshed one a message
+On the socket, the gateway admits a socket by `admit`, which resolves `true` or `false` (the token of its handshake
+checked by `verify`, its identity in `socket.data.user`); each message presents that token as `Authorization: Bearer`, and the refreshed one a message
 carries in `__bearerToken` is adopted when `verify` accepts it — a long-lived socket follows the refresh without
 reconnecting. A refused one leaves the current token in place. Without a provider marked `@SocketIOBearer()`, `admit`
 refuses every socket. Two marked: the application does not start.
@@ -98,11 +106,13 @@ export class AppGateway implements OnGatewayInit, OnGatewayConnection {
 
     afterInit(namespace: Namespace): void {
         namespace.use((socket, next) => {
-            if (this.bridge.admit(socket) === true) {
-                next();
-            } else {
-                next(new Error('Unauthorized'));   // the client gets connect_error
-            }
+            void this.bridge.admit(socket).then((admitted) => {
+                if (admitted === true) {
+                    next();
+                } else {
+                    next(new Error('Unauthorized'));   // the client gets connect_error
+                }
+            });
         });
     }
 
@@ -131,9 +141,9 @@ export class ApiWsModule {}
 | `errorOf(error, channel)` | the answer of a failure — by default the status and the response of an `HttpException`, 500 otherwise |
 
 The guards run as on REST, in the order of REST: the global ones (`main.ts`, `APP_GUARD`), then the controller's and
-the method's (`@UseGuards`), resolved from the module of the controller. The pipes and the interceptors carried are the
-global ones (`main.ts`, `APP_PIPE`, `APP_INTERCEPTOR`): a `@UsePipes` or a `@UseInterceptors` on a controller is not.
-The routes are read at `onApplicationBootstrap`.
+the method's (`@UseGuards`), resolved from the module of the controller. The pipes and the interceptors run as on REST
+too: the global ones (`main.ts`, `APP_PIPE`, `APP_INTERCEPTOR`), the controller's and the method's (`@UsePipes`,
+`@UseInterceptors`), the pipes of a parameter, as classes or instances. The routes are read at `onApplicationBootstrap`.
 
 ## The protocol
 

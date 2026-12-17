@@ -47,11 +47,13 @@ export class AppGateway implements OnGatewayInit, OnGatewayConnection {
 
     afterInit(namespace: Namespace): void {
         namespace.use((socket, next) => {
-            if (this.bridge.admit(socket) === true) {
-                next();
-            } else {
-                next(new Error('Unauthorized'));
-            }
+            void this.bridge.admit(socket).then((admitted) => {
+                if (admitted === true) {
+                    next();
+                } else {
+                    next(new Error('Unauthorized'));
+                }
+            });
         });
     }
 

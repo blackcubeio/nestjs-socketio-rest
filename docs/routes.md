@@ -49,18 +49,24 @@ a guard that throws gives its own exception.
 
 ## Pipes and interceptors
 
-The global ones run: `useGlobalPipes()`, `useGlobalInterceptors()`, `APP_PIPE`, `APP_INTERCEPTOR`. A `@UsePipes` or a
-`@UseInterceptors` on a controller is not carried.
+They run as on REST, resolved from the module of the controller:
 
-A pipe on a parameter runs when it is given as an **instance**, and is skipped without a word when it is given as a
-**class**:
+- the global ones — `useGlobalPipes()`, `useGlobalInterceptors()`, `APP_PIPE`, `APP_INTERCEPTOR`;
+- `@UsePipes` and `@UseInterceptors` on the controller and on the method;
+- the pipes of a parameter, given as a class or as an instance.
 
-| Declared | On the socket |
-|---|---|
-| `@Param('n', new ParseIntPipe()) n: number` | runs: `{ n: '42' }` gives `42`, `{ n: 'x' }` gives `400 Validation failed (numeric string is expected)` |
-| `@Param('n', ParseIntPipe) n: number` | skipped: `n` is the string `'42'`, `{ n: 'x' }` reaches the method |
+```typescript
+@SocketIOEnable()
+@UseInterceptors(StampInterceptor)
+@Controller('piped')
+export class PipedController {
+    @Get(':n')
+    get(@Param('n', ParseIntPipe) n: number): unknown { /* … */ }
+}
+```
 
-On a route served on the socket, give parameter pipes as instances.
+`{ n: '42' }` reaches the method as the number `42`; `{ n: 'x' }` gives
+`400 Validation failed (numeric string is expected)` — the same as `GET /api/piped/x`.
 
 ## Answers
 
