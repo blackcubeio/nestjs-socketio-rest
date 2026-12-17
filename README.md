@@ -159,9 +159,20 @@ not start.
 
 The channels are bound with `socket.on`, not `onAny`: they go through the middlewares of the socket (`socket.use`).
 
+## Related packages
+
+| Package | |
+|---|---|
+| [`axum-socketio-rest`](https://crates.io/crates/axum-socketio-rest) | the same bridge for axum: same channels, same messages, same answers |
+| [`@blackcube/aurelia-api`](https://www.npmjs.com/package/@blackcube/aurelia-api) | the Aurelia 2 client: its Socket.io transport sends `<verb>:<path>` and reads the ack as an HTTP response; `AuthReconnectCodec` refreshes the token and carries it in `__bearerToken` |
+
 ## Scripts
 
 ```bash
 npm run build   # dist/: CommonJS, ES module, declarations
 npm test        # a real NestJS application and a real Socket.IO client
 ```
+
+## License
+
+BSD-3-Clause — see [LICENSE.md](LICENSE.md).

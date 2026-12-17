@@ -58,7 +58,7 @@ handleConnection(socket: Socket): void {
 | the login route | HTTP only (not marked), `@SocketIOBearerPublic()` on it when the guard is `APP_GUARD` |
 | the guard | `APP_GUARD` (every route, public ones marked), or `@UseGuards(SocketIOBearerGuard)` per controller |
 | `SocketIOBearerController` | listed in a module covered by the global prefix |
-| CORS | the HTTP CORS must allow credentials for the cookie (`credentials: true`, an explicit origin) |
+| CORS | the HTTP CORS must allow credentials for the cookie (`credentials: true`, an explicit origin), and expose the headers the client reads: `X-Pagination-*`, `Vary` |
 
 ## Build
 
@@ -71,6 +71,8 @@ handleConnection(socket: Socket): void {
 
 - `src/rest-socket.bridge.spec.ts`: a real NestJS application on Express, its global prefix and a strict
   `ValidationPipe`, `SocketIOBearerGuard` as `APP_GUARD`, a gateway admitting by `admit`, a real `socket.io-client`
-  and `fetch`. No mock. On 2026-12-17: 26 passed.
+  and `fetch`. No mock. On 2026-12-17: 27 passed.
 - The test bearer is asynchronous (`Tokens`), a synchronous one (`SyncTokens`) runs the same cases; both accept the
   empty token: the specs prove the package never presents it.
+- The client side: `@blackcube/aurelia-api` runs its own tests, in Chromium, against an application on this package
+  (`test/server/main.ts` there), on both transports.
