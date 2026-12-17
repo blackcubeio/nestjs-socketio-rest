@@ -19,38 +19,68 @@ import {
     Req,
     Res,
     type Type,
-    UnauthorizedException,
     UseGuards,
     ValidationPipe,
 } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { IoAdapter } from '@nestjs/platform-socket.io';
 import { Test } from '@nestjs/testing';
-import { type OnGatewayConnection, WebSocketGateway } from '@nestjs/websockets';
+import { type OnGatewayConnection, type OnGatewayInit, WebSocketGateway } from '@nestjs/websockets';
 import { IsString } from 'class-validator';
 import type { AddressInfo } from 'node:net';
-import type { Socket } from 'socket.io';
+import type { Namespace, Socket } from 'socket.io';
 import { io, type Socket as ClientSocket } from 'socket.io-client';
+import { refreshCookie } from './refresh-cookie';
 import { RestSocketBridge } from './rest-socket.bridge';
+import { SocketIOBearerController } from './socket-io-bearer.controller';
+import { SocketIOBearer } from './socket-io-bearer.decorator';
+import { SocketIOBearerGuard } from './socket-io-bearer.guard';
 import { SocketIOEnable } from './socket-io-enable.decorator';
-import type { ISocketIORestOptions, ISocketIORestResponse } from './socket-io-rest.interfaces';
+import type { ISocketIOBearer, ISocketIORestOptions, ISocketIORestResponse } from './socket-io-rest.interfaces';
 import { SOCKET_BEARER_FIELD } from './socket-io-rest.interfaces';
 import { SocketIORestModule } from './socket-io-rest.module';
 
 /**
- * THE BRIDGE IN A REAL APPLICATION — NestJS on Express, its global pipe and guard, a gateway that calls `serve`, a real
- * Socket.IO client: no mock.
+ * THE BRIDGE IN A REAL APPLICATION — NestJS on Express, its global pipe and the bearer guard, a gateway that admits by
+ * the bearer and calls `serve`, a real Socket.IO client and `fetch`: no mock.
  */
 
+/** The access token of `account-1`. */
 const TOKEN = 'secret';
 
-/** The headers of a socket, as an application gives them: its handshake token as `Authorization`. */
+/** The access token of `account-2` — the one the refresh makes. */
+const FRESH = 'fresh-secret';
+
+/** The refresh token the cookie carries. */
+const REFRESH = 'refresh-secret';
+
 const OPTIONS: ISocketIORestOptions = {
     prefix: '/api',
-    headersOf: (socket: Socket) => {
-        return { Authorization: `Bearer ${String(socket.handshake.auth.token)}` };
-    },
 };
+
+/** The access tokens of the test application: two valid ones, one refresh — and the empty token, accepted to prove the
+ * package never presents it. */
+@SocketIOBearer()
+@Injectable()
+class Tokens implements ISocketIOBearer<{ id: string }> {
+    verify(accessToken: string): { id: string } | null {
+        let user: { id: string } | null = null;
+
+        if (accessToken === TOKEN) {
+            user = { id: 'account-1' };
+        } else if (accessToken === FRESH) {
+            user = { id: 'account-2' };
+        } else if (accessToken === '') {
+            user = { id: 'empty' };
+        }
+
+        return user;
+    }
+
+    refresh(refreshToken: string): string | null {
+        return refreshToken === REFRESH ? FRESH : null;
+    }
+}
 
 class ItemCreation {
     @IsString()
@@ -62,31 +92,14 @@ interface ITrailed {
     trail?: string[];
 }
 
-/** A global guard, as on REST: the token in `Authorization`, the account attached to the request. */
-@Injectable()
-class TokenGuard implements CanActivate {
-    canActivate(context: ExecutionContext): boolean {
-        const request = context.switchToHttp().getRequest<ITrailed & { headers: Record<string, string | undefined>; user?: unknown }>();
-
-        if (request.headers.authorization !== `Bearer ${TOKEN}`) {
-            throw new UnauthorizedException('Invalid token.');
-        }
-
-        request.user = { id: 'account-1' };
-        request.trail = ['token'];
-
-        return true;
-    }
-}
-
-/** A guard of a controller (`@UseGuards`), resolved from its module: it reads what the global guard attached — it runs
- * after it, as on REST — and lets through. */
+/** A guard of a controller (`@UseGuards`), resolved from its module: it reads the account the bearer guard attached —
+ * it runs after it, as on REST — and lets through. */
 @Injectable()
 class OwnerGuard implements CanActivate {
     canActivate(context: ExecutionContext): boolean {
         const request = context.switchToHttp().getRequest<ITrailed & { user?: { id: string } }>();
 
-        request.trail = [...(request.trail ?? []), `owner:${request.user?.id ?? 'nobody'}`];
+        request.trail = [`owner:${request.user?.id ?? 'nobody'}`];
 
         return true;
     }
@@ -173,12 +186,23 @@ class OwnedController {
     }
 }
 
-/** The gateway of the application: its namespace, the bridge's channels at the connection. */
+/** The gateway of the application: its namespace, the handshake by the bearer, the bridge's channels at the
+ * connection. */
 @WebSocketGateway({ namespace: '/test', transports: ['websocket'] })
-class TestGateway implements OnGatewayConnection {
+class TestGateway implements OnGatewayInit, OnGatewayConnection {
     constructor(
         private readonly bridge: RestSocketBridge,
     ) {
+    }
+
+    afterInit(namespace: Namespace): void {
+        namespace.use((socket: Socket, next: (error?: Error) => void) => {
+            if (this.bridge.admit(socket) === true) {
+                next();
+            } else {
+                next(new Error('Unauthorized'));
+            }
+        });
     }
 
     handleConnection(socket: Socket): void {
@@ -186,12 +210,16 @@ class TestGateway implements OnGatewayConnection {
     }
 }
 
-/** An application of these controllers, with these options. */
-function moduleOf(options: ISocketIORestOptions, controllers: Type[]): Type {
+/** An application of these controllers — with its bearer or without —, with these options, the bearer guard global. */
+function moduleOf(options: ISocketIORestOptions, controllers: Type[], withBearer = true): Type {
     @Module({
         imports: [SocketIORestModule.forRoot(options)],
-        controllers,
-        providers: [TestGateway, { provide: APP_GUARD, useClass: TokenGuard }],
+        controllers: [...controllers, SocketIOBearerController],
+        providers: [
+            TestGateway,
+            { provide: APP_GUARD, useClass: SocketIOBearerGuard },
+            ...(withBearer === true ? [Tokens] : []),
+        ],
     })
     class TestModule {
     }
@@ -199,40 +227,83 @@ function moduleOf(options: ISocketIORestOptions, controllers: Type[]): Type {
     return TestModule;
 }
 
-/** The application started on a free port, its global pipe set as `main.ts` would; the URL of its namespace. */
-async function start(options: ISocketIORestOptions, controllers: Type[]): Promise<{ app: INestApplication; url: string }> {
-    const moduleRef = await Test.createTestingModule({ imports: [moduleOf(options, controllers)] }).compile();
+/** The application started on a free port, its global prefix and pipe set as `main.ts` would; its HTTP base and the
+ * URL of its namespace. */
+async function start(options: ISocketIORestOptions, controllers: Type[], withBearer = true): Promise<{ app: INestApplication; base: string; url: string }> {
+    const moduleRef = await Test.createTestingModule({ imports: [moduleOf(options, controllers, withBearer)] }).compile();
     const app = moduleRef.createNestApplication({ logger: false });
 
+    app.setGlobalPrefix('api');
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true }));
     app.useWebSocketAdapter(new IoAdapter(app));
     await app.listen(0);
 
-    return { app, url: `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/test` };
+    const base = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}`;
+
+    return { app, base, url: `${base}/test` };
 }
 
-function connect(url: string, token: string): Promise<ClientSocket> {
+/** A client on the namespace with this handshake `auth` — rejected by a `connect_error`. */
+function connectWith(url: string, auth: Record<string, unknown>): Promise<ClientSocket> {
     return new Promise((resolve, reject) => {
-        const socket = io(url, { transports: ['websocket'], auth: { token }, reconnection: false });
+        const socket = io(url, { transports: ['websocket'], auth, reconnection: false });
 
         socket.on('connect', () => {
             resolve(socket);
         });
-        socket.on('connect_error', reject);
+        socket.on('connect_error', (error: Error) => {
+            socket.close();
+            reject(error);
+        });
     });
+}
+
+function connect(url: string, token: string): Promise<ClientSocket> {
+    return connectWith(url, { token });
+}
+
+/** Whether the namespace admits a client with this handshake `auth`. */
+async function admits(url: string, auth: Record<string, unknown>): Promise<boolean> {
+    let admitted = false;
+
+    try {
+        const socket = await connectWith(url, auth);
+
+        socket.close();
+        admitted = true;
+    } catch {
+        admitted = false;
+    }
+
+    return admitted;
 }
 
 function ask(socket: ClientSocket, channel: string, message: object = {}): Promise<ISocketIORestResponse> {
     return socket.timeout(1000).emitWithAck(channel, message);
 }
 
+/** The user of an item read on the socket. */
+async function userOnSocket(socket: ClientSocket, message: object): Promise<unknown> {
+    const response = await ask(socket, 'get:/items/:id', message);
+
+    return (response.body as { user?: { id: string } }).user?.id;
+}
+
+/** A REST request: its status, its `Set-Cookie`, its body. */
+async function rest(url: string, init: RequestInit = {}): Promise<{ status: number; cookie: string | null; body: unknown }> {
+    const response = await fetch(url, init);
+
+    return { status: response.status, cookie: response.headers.get('set-cookie'), body: await response.json() };
+}
+
 describe('RestSocketBridge', () => {
     let app: INestApplication;
     let socket: ClientSocket;
+    let base: string;
     let url: string;
 
     beforeAll(async () => {
-        ({ app, url } = await start(OPTIONS, [ItemsController, KindsController, OwnedController]));
+        ({ app, base, url } = await start(OPTIONS, [ItemsController, KindsController, OwnedController]));
         socket = await connect(url, TOKEN);
     });
 
@@ -258,7 +329,7 @@ describe('RestSocketBridge', () => {
         expect(await ask(socket, 'get:/items', { page: '2' })).toEqual({ statusCode: 200, headers: { 'X-Total-Count': '2' }, body: { query: { page: '2' } } });
     });
 
-    it('takes the path parameters out of the message, gives the request its prefixed path, runs the global guard', async () => {
+    it('takes the path parameters out of the message, gives the request its prefixed path, runs the bearer guard', async () => {
         const response = await ask(socket, 'get:/items/:id', { id: 'a' });
 
         expect(response.statusCode).toBe(200);
@@ -288,29 +359,26 @@ describe('RestSocketBridge', () => {
     });
 
     it('takes the reserved bearer field out of the message — it reaches neither the body (the strict pipe would refuse it) nor the query', async () => {
-        // POST: the body goes through whitelist: true, forbidNonWhitelisted: true — were the field still there, it is a 400.
-        expect((await ask(socket, 'post:/items', { name: 'x', [SOCKET_BEARER_FIELD]: 'fresh' })).statusCode).toBe(201);
-        // GET: the rest is the query — the reserved field must not surface there either.
-        expect((await ask(socket, 'get:/items', { page: '2', [SOCKET_BEARER_FIELD]: 'fresh' })).body).toEqual({ query: { page: '2' } });
-    });
-
-    it('binds no listener for a route nobody marked: no ack', async () => {
-        await expect(ask(socket, 'get:/hidden')).rejects.toThrow();
-    });
-
-    it('refuses as the guard refuses: a socket with another token gets the 401 of REST', async () => {
-        const stranger = await connect(url, 'other');
+        const client = await connect(url, TOKEN);
 
         try {
-            expect((await ask(stranger, 'get:/items')).statusCode).toBe(401);
+            // POST: the body goes through whitelist: true, forbidNonWhitelisted: true — were the field still there, it is a 400.
+            expect((await ask(client, 'post:/items', { name: 'x', [SOCKET_BEARER_FIELD]: FRESH })).statusCode).toBe(201);
+            // GET: the rest is the query — the reserved field must not surface there either.
+            expect((await ask(client, 'get:/items', { page: '2', [SOCKET_BEARER_FIELD]: FRESH })).body).toEqual({ query: { page: '2' } });
         } finally {
-            stranger.close();
+            client.close();
         }
     });
 
-    it('runs the guards of the controller and of the method (@UseGuards) after the global one, in the order of REST', async () => {
-        expect((await ask(socket, 'get:/owned')).body).toEqual({ trail: ['token', 'owner:account-1'] });
-        expect((await ask(socket, 'get:/owned/:id', { id: 'admin' })).body).toEqual({ id: 'admin', trail: ['token', 'owner:account-1', 'admin'] });
+    it('binds no listener for a route nobody marked, nor for the routes of the refresh: no ack', async () => {
+        await expect(ask(socket, 'get:/hidden')).rejects.toThrow();
+        await expect(ask(socket, 'post:/auth/refresh')).rejects.toThrow();
+    });
+
+    it('runs the guards of the controller and of the method (@UseGuards) after the bearer guard, in the order of REST', async () => {
+        expect((await ask(socket, 'get:/owned')).body).toEqual({ trail: ['owner:account-1'] });
+        expect((await ask(socket, 'get:/owned/:id', { id: 'admin' })).body).toEqual({ id: 'admin', trail: ['owner:account-1', 'admin'] });
     });
 
     it('answers the 403 of REST when a guard of the route says no', async () => {
@@ -331,6 +399,115 @@ describe('RestSocketBridge', () => {
         } finally {
             client.close();
             await custom.app.close();
+        }
+    });
+
+    it('admits a socket whose handshake token the bearer verifies, and no other', async () => {
+        expect(await admits(url, { token: TOKEN })).toBe(true);
+        expect(await admits(url, { token: 'forged' })).toBe(false);
+        expect(await admits(url, { token: '' })).toBe(false);
+        expect(await admits(url, {})).toBe(false);
+    });
+
+    it('admits no socket when no provider is marked @SocketIOBearer()', async () => {
+        const unguarded = await start(OPTIONS, [ItemsController], false);
+
+        try {
+            expect(await admits(unguarded.url, { token: TOKEN })).toBe(false);
+        } finally {
+            await unguarded.app.close();
+        }
+    });
+
+    it('presents the token of the socket over an authorization of headersOf', async () => {
+        const forging = await start({ ...OPTIONS, headersOf: () => {
+            return { Authorization: 'Bearer forged' };
+        } }, [ItemsController]);
+        const client = await connect(forging.url, TOKEN);
+
+        try {
+            expect(await userOnSocket(client, { id: 'a' })).toBe('account-1');
+        } finally {
+            client.close();
+            await forging.app.close();
+        }
+    });
+
+    it('adopts a refreshed token before the message is served, and keeps it for the next ones', async () => {
+        const client = await connect(url, TOKEN);
+
+        try {
+            expect(await userOnSocket(client, { id: 'a', [SOCKET_BEARER_FIELD]: FRESH })).toBe('account-2');
+            expect(await userOnSocket(client, { id: 'a' })).toBe('account-2');
+        } finally {
+            client.close();
+        }
+    });
+
+    it('keeps the current token when the refreshed one is not valid', async () => {
+        const client = await connect(url, TOKEN);
+
+        try {
+            expect((await ask(client, 'get:/items/:id', { id: 'a', [SOCKET_BEARER_FIELD]: 'forged' })).statusCode).toBe(200);
+            expect(await userOnSocket(client, { id: 'a' })).toBe('account-1');
+        } finally {
+            client.close();
+        }
+    });
+
+    it('guards REST with the 401 of Nest, and gives the route the identity of a valid bearer', async () => {
+        for (const authorization of [undefined, 'Bearer forged', `Basic ${TOKEN}`]) {
+            const answer = await rest(`${base}/api/items/a`, authorization === undefined ? {} : { headers: { Authorization: authorization } });
+
+            expect(answer.status).toBe(401);
+            expect(answer.body).toEqual({ message: 'Unauthorized', statusCode: 401 });
+        }
+
+        const answer = await rest(`${base}/api/items/a`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+
+        expect(answer.status).toBe(200);
+        expect((answer.body as { user: unknown }).user).toEqual({ id: 'account-1' });
+    });
+
+    it('refreshes from the cookie, and says why not otherwise', async () => {
+        const refresh = (headers: Record<string, string> = {}) => {
+            return rest(`${base}/api/auth/refresh`, { method: 'POST', headers });
+        };
+
+        expect((await refresh()).body).toEqual({ message: 'no_refresh', error: 'Unauthorized', statusCode: 401 });
+        expect((await refresh({ Cookie: 'refreshToken=forged' })).body).toEqual({ message: 'invalid_refresh', error: 'Unauthorized', statusCode: 401 });
+        // The first refreshToken only: empty, there is none — a second one is not looked for.
+        expect((await refresh({ Cookie: `refreshToken=; refreshToken=${REFRESH}` })).body).toEqual({ message: 'no_refresh', error: 'Unauthorized', statusCode: 401 });
+
+        const refreshed = await refresh({ Cookie: `theme=dark; refreshToken=${REFRESH}` });
+
+        expect(refreshed.status).toBe(200);
+        expect(refreshed.body).toEqual({ token: FRESH });
+
+        const item = await rest(`${base}/api/items/a`, { headers: { Authorization: `Bearer ${FRESH}` } });
+
+        expect((item.body as { user: unknown }).user).toEqual({ id: 'account-2' });
+    });
+
+    it('logs out by clearing the cookie with the attributes it was set with', async () => {
+        const answer = await rest(`${base}/api/auth/logout`, { method: 'POST' });
+
+        expect(answer.status).toBe(200);
+        expect(answer.body).toEqual({ ok: true });
+        expect(answer.cookie?.startsWith('refreshToken=;')).toBe(true);
+
+        for (const attribute of ['Max-Age=0', 'HttpOnly', 'Secure', 'SameSite=None', 'Path=/']) {
+            expect(answer.cookie).toContain(attribute);
+        }
+    });
+
+    it('sets the refresh cookie httpOnly, cross-site, and expiring with the token', () => {
+        const cookie = refreshCookie(REFRESH, new Date(1_800_000_000_000));
+
+        expect(cookie.startsWith(`refreshToken=${REFRESH};`)).toBe(true);
+
+        for (const attribute of ['HttpOnly', 'Secure', 'SameSite=None', 'Path=/', 'Expires=Fri, 15 Jan 2027 08:00:00 GMT']) {
+            expect(cookie).toContain(attribute);
         }
     });
 
@@ -357,5 +534,24 @@ describe('RestSocketBridge', () => {
         const duplicated = moduleRef.createNestApplication({ logger: false });
 
         await expect(duplicated.init()).rejects.toThrow('RestSocketBridge: channels declared twice: get:/same');
+    });
+
+    it('does not start when two providers are marked @SocketIOBearer()', async () => {
+        @SocketIOBearer()
+        @Injectable()
+        class OtherTokens extends Tokens {
+        }
+
+        @Module({
+            imports: [SocketIORestModule.forRoot(OPTIONS)],
+            providers: [Tokens, OtherTokens],
+        })
+        class DoubleModule {
+        }
+
+        const moduleRef = await Test.createTestingModule({ imports: [DoubleModule] }).compile();
+        const doubled = moduleRef.createNestApplication({ logger: false });
+
+        await expect(doubled.init()).rejects.toThrow('SocketIOBearerService: 2 providers marked @SocketIOBearer(), one expected');
     });
 });

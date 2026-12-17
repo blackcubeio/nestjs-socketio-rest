@@ -40,17 +40,69 @@ export class UsersController {
 }
 ```
 
+## The bearer
+
+The application marks the provider that holds its access tokens with `@SocketIOBearer()` — `verify`, `refresh` — and
+the package does the rest, the same way on REST and on the socket.
+
+```typescript
+import { type ISocketIOBearer, SocketIOBearer, SocketIOBearerController, SocketIOBearerGuard, refreshCookie } from '@blackcube/nestjs-socketio-rest';
+
+@SocketIOBearer()
+@Injectable()
+export class SocketTokens implements ISocketIOBearer<IUserIdentity> {
+    constructor(private readonly tokensService: TokensService) {}
+
+    verify(accessToken: string): IUserIdentity | null { /* signature, expiry */ }
+    refresh(refreshToken: string): string | null { /* a new access token */ }
+}
+
+@UseGuards(SocketIOBearerGuard)          // or APP_GUARD
+@SocketIOEnable()
+@Controller('items')
+export class ItemsController { /* request.user is the identity verify gave */ }
+
+@Module({
+    controllers: [ItemsController, SocketIOBearerController],   // POST /auth/refresh, POST /auth/logout
+    providers: [SocketTokens],
+})
+export class ApiRestModule {}
+```
+
+| | |
+|---|---|
+| `SocketIOBearerGuard` | the `Authorization: Bearer` of a request checked by `verify`, its identity put on it (`request.user`); otherwise `401 { message: "Unauthorized", statusCode: 401 }`; the routes of `SocketIOBearerController` stay public, even with the guard as `APP_GUARD` |
+| `POST /auth/refresh` | reads the httpOnly cookie `refreshToken` (no `cookie-parser` needed), answers `{ token }` made by `refresh`; without the cookie `401 no_refresh`, refused `401 invalid_refresh` |
+| `POST /auth/logout` | clears the cookie, answers `{ ok: true }` |
+| `refreshCookie(refreshToken, expiresAt)` | the `Set-Cookie` the login of the application sets: httpOnly, `SameSite=None`, `Secure`, on `/`, expiring with the token |
+
+On the socket, the gateway admits a socket by `admit` (the token of its handshake checked by `verify`, its identity in
+`socket.data.user`); each message presents that token as `Authorization: Bearer`, and the refreshed one a message
+carries in `__bearerToken` is adopted when `verify` accepts it — a long-lived socket follows the refresh without
+reconnecting. A refused one leaves the current token in place. Without a provider marked `@SocketIOBearer()`, `admit`
+refuses every socket. Two marked: the application does not start.
+
 ## Serve them
 
-Import the module where the gateway lives, call `serve` at the connection. The gateway keeps its namespace and its
-handshake.
+Import the module once (it is global), admit a socket by `admit` in the middleware of the gateway, call `serve` at the
+connection. The gateway keeps its namespace.
 
 ```typescript
 import { RestSocketBridge, SocketIORestModule } from '@blackcube/nestjs-socketio-rest';
 
 @WebSocketGateway({ namespace: '/app', transports: ['websocket'] })
-export class AppGateway implements OnGatewayConnection {
+export class AppGateway implements OnGatewayInit, OnGatewayConnection {
     constructor(private readonly bridge: RestSocketBridge) {}
+
+    afterInit(namespace: Namespace): void {
+        namespace.use((socket, next) => {
+            if (this.bridge.admit(socket) === true) {
+                next();
+            } else {
+                next(new Error('Unauthorized'));   // the client gets connect_error
+            }
+        });
+    }
 
     handleConnection(socket: Socket): void {
         this.bridge.serve(socket);
@@ -62,7 +114,6 @@ export class AppGateway implements OnGatewayConnection {
         SocketIORestModule.forRoot({
             include: [ApiRestModule],
             prefix: '/api',
-            headersOf: (socket) => ({ authorization: `Bearer ${socket.handshake.auth.token}` }),
         }),
     ],
     providers: [AppGateway],
@@ -74,7 +125,7 @@ export class ApiWsModule {}
 |---|---|
 | `include` | the modules whose controllers are read — every controller when absent |
 | `prefix` | the prefix the REST routes are served under: the `path` of the request carries it, the channel does not |
-| `headersOf(socket)` | the headers of the request made of a message — read by the guards as on REST |
+| `headersOf(socket)` | other headers of the request made of a message — read by the guards as on REST; the `authorization` of the bearer wins |
 | `errorOf(error, channel)` | the answer of a failure — by default the status and the response of an `HttpException`, 500 otherwise |
 
 The guards run as on REST, in the order of REST: the global ones (`main.ts`, `APP_GUARD`), then the controller's and
@@ -87,14 +138,14 @@ The routes are read at `onApplicationBootstrap`.
 | | |
 |---|---|
 | Channel | `<verb>:<path>`: the HTTP method in lowercase, the REST path template without its prefix — `get:/items/:id` |
-| Message | an object: the path parameters (`id`) and the rest — the query of a `GET` or a `DELETE`, the body otherwise |
+| Handshake | `auth: { token }` — the access token, checked by `admit` |
+| Message | an object: the path parameters (`id`) and the rest — the query of a `GET` or a `DELETE`, the body otherwise; `__bearerToken` (a refreshed access token) is adopted and taken out |
 | Answer | the ack, as an HTTP response: `{ "statusCode": 200, "headers": {}, "body": … }`; the headers a route writes (`@Res({ passthrough: true })`) are in `headers` |
 
 A route declared on several paths answers each of their channels. Two routes on the same channel: the application does
 not start.
 
-The channels are bound with `socket.on`, not `onAny`: they go through the middlewares of the socket (`socket.use`),
-where an application can check its token at every message.
+The channels are bound with `socket.on`, not `onAny`: they go through the middlewares of the socket (`socket.use`).
 
 ## Scripts
 
