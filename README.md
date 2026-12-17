@@ -6,6 +6,8 @@ through Nest — the same guards, the same pipes, the same interceptors, the sam
 One gateway serves them all: one `connection` listener on the namespace, whatever the number of routes, and one
 listener per channel on each socket.
 
+Documentation: [docs/](docs/index.md) for developers, [llm-doc/](llm-doc/index.md) for LLMs.
+
 ## Installation
 
 ```bash
@@ -57,7 +59,7 @@ export class SocketTokens implements ISocketIOBearer<IUserIdentity> {
     refresh(refreshToken: string): string | null { /* a new access token */ }
 }
 
-@UseGuards(SocketIOBearerGuard)          // or APP_GUARD
+@UseGuards(SocketIOBearerGuard)          // per controller: as APP_GUARD it would guard the login too (docs/bearer.md)
 @SocketIOEnable()
 @Controller('items')
 export class ItemsController { /* request.user is the identity verify gave */ }
