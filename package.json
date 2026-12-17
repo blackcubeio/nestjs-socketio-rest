@@ -4,6 +4,14 @@
     "description": "Blackcube NestJS bridge: the REST routes marked @SocketIOEnable() served on Socket.IO by the same controller methods",
     "author": "Philippe Gaultier <philippe@blackcube.io>",
     "license": "BSD-3-Clause",
+    "homepage": "https://github.com/blackcubeio/nestjs-socketio-rest",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/blackcubeio/nestjs-socketio-rest.git"
+    },
+    "bugs": {
+        "url": "https://github.com/blackcubeio/nestjs-socketio-rest/issues"
+    },
     "type": "module",
     "module": "./dist/index.es.js",
     "main": "./dist/index.cjs",
