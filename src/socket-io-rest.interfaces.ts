@@ -22,10 +22,11 @@ export const REFRESH_COOKIE = 'refreshToken';
  *     `Authorization: Bearer` on each message, and a refreshed one (`SOCKET_BEARER_FIELD`) adopted when valid.
  */
 export interface ISocketIOBearer<TUser = unknown> {
-    /** An access token checked (its signature, its expiry): its identity, `null` when it is not valid. */
-    verify(accessToken: string): TUser | null;
-    /** A new access token made from the refresh token of the cookie, `null` when it is refused. */
-    refresh(refreshToken: string): string | null;
+    /** An access token checked (its signature, its expiry, its account): its identity, `null` when it is not valid —
+     * synchronous or not, the package awaits it. */
+    verify(accessToken: string): TUser | null | Promise<TUser | null>;
+    /** A new access token made from the refresh token of the cookie, `null` when it is refused — synchronous or not. */
+    refresh(refreshToken: string): string | null | Promise<string | null>;
 }
 
 /**

@@ -1,5 +1,6 @@
 export { RestSocketBridge } from './rest-socket.bridge';
 export { refreshCookie } from './refresh-cookie';
+export { SOCKET_IO_BEARER_PUBLIC_KEY, SocketIOBearerPublic } from './socket-io-bearer-public.decorator';
 export { SOCKET_IO_BEARER_KEY, SocketIOBearer } from './socket-io-bearer.decorator';
 export { SocketIOBearerController } from './socket-io-bearer.controller';
 export { SocketIOBearerGuard } from './socket-io-bearer.guard';

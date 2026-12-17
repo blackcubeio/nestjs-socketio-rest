@@ -128,8 +128,9 @@ function segmentsOf(declared: string | string[] | undefined): string[] {
  * The guards are run by the bridge itself (`GuardsConsumer`, the consumer of REST): `ExternalContextCreator` resolves
  * the enhancers of a PROVIDER only — for a controller it finds no module (`getContextModuleKey` and `getHostModuleKey`
  * both look among the providers) and drops the guards of `@UseGuards` without a word. The bridge resolves them from the
- * module of the controller, where Nest instantiated them, after the global ones of `ApplicationConfig`. A `@UsePipes`
- * or a `@UseInterceptors` on a controller is not carried, for the same reason.
+ * module of the controller, where Nest instantiated them, after the global ones of `ApplicationConfig`. The pipes and
+ * the interceptors, the controller's and the parameters' included, are resolved by `ExternalContextCreator` once it is
+ * told that module (`contextCreatorOf`).
  *
  * The channels are bound on each socket by the gateway of the application (`serve`, at its connection), ONE listener
  * per channel (`socket.on`): they go through the middlewares of the socket (`socket.use`) — `onAny` would not.
@@ -202,7 +203,7 @@ export class RestSocketBridge implements OnApplicationBootstrap {
      * refuses the socket — when the token is absent or not valid, and when no provider is marked `@SocketIOBearer()`: a
      * token nobody can check admits nobody.
      */
-    admit(socket: Socket): boolean {
+    async admit(socket: Socket): Promise<boolean> {
         const auth = socket.handshake.auth as { token?: unknown } | undefined;
         const token = typeof auth?.token === 'string' ? auth.token : '';
         let admitted = false;
@@ -210,7 +211,7 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         if (this.bearerService.enabled === false) {
             this.logger.error(`${socket.id} : refused — admit without a provider marked @SocketIOBearer()`);
         } else {
-            admitted = this.adopt(socket, token);
+            admitted = await this.adopt(socket, token);
         }
 
         return admitted;
@@ -237,7 +238,7 @@ export class RestSocketBridge implements OnApplicationBootstrap {
     /** The REST method called with the request made of the message, once its guards let it through; its answer —
      * `MapOutputToSocketIO` —, or the answer of its failure. */
     private async responseOf(route: IRestSocketRoute, socket: Socket, message: unknown): Promise<ISocketIORestResponse> {
-        this.adoptRefreshed(route, socket, message);
+        await this.adoptRefreshed(route, socket, message);
 
         const request = this.requestOf(route, socket, message);
         const response = new RestSocketResponse();
@@ -262,17 +263,17 @@ export class RestSocketBridge implements OnApplicationBootstrap {
 
     /** The refreshed token a message carries (`SOCKET_BEARER_FIELD`), adopted BEFORE the message is served, so this
      * message already presents it; refused, the current token stays. */
-    private adoptRefreshed(route: IRestSocketRoute, socket: Socket, message: unknown): void {
+    private async adoptRefreshed(route: IRestSocketRoute, socket: Socket, message: unknown): Promise<void> {
         const refreshed = typeof message === 'object' && message !== null ? (message as Record<string, unknown>)[SOCKET_BEARER_FIELD] : undefined;
 
-        if (typeof refreshed === 'string' && refreshed !== '' && this.bearerService.enabled === true && this.adopt(socket, refreshed) === false) {
+        if (typeof refreshed === 'string' && refreshed !== '' && this.bearerService.enabled === true && (await this.adopt(socket, refreshed)) === false) {
             this.logger.warn(`${route.channel} : ${SOCKET_BEARER_FIELD} refused on ${socket.id} — current token kept`);
         }
     }
 
     /** A token checked by the bearer and, when valid, kept on the socket with its identity. */
-    private adopt(socket: Socket, token: string): boolean {
-        const user = token === '' ? null : this.bearerService.verify(token);
+    private async adopt(socket: Socket, token: string): Promise<boolean> {
+        const user = token === '' ? null : await this.bearerService.verify(token);
 
         if (user !== null) {
             this.tokens.set(socket, token);
@@ -346,7 +347,7 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         if (typeof method === 'function' && requestMethod !== undefined && verb !== undefined) {
             const statusCode = this.reflector.get<number | undefined>(HTTP_CODE_METADATA, method) ?? (requestMethod === RequestMethod.POST ? HttpStatus.CREATED : HttpStatus.OK);
             const guards = this.guardsOf(wrapper, controller, method);
-            const handler = this.externalContextCreator.create(
+            const handler = this.contextCreatorOf(wrapper).create(
                 instance,
                 method as (...args: unknown[]) => unknown,
                 methodName,
@@ -376,6 +377,22 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         }
 
         return routes;
+    }
+
+    /** The `ExternalContextCreator` of Nest, told the module of the controller: on its own it looks for the module of an
+     * instance among the PROVIDERS (`getContextModuleKey`) — a controller is none, the key is empty, and every enhancer
+     * given as a class (a pipe of a parameter, `@UsePipes`, `@UseInterceptors`) is dropped without a word. With the key
+     * of the module, Nest resolves them where it instantiated them, as on REST. */
+    private contextCreatorOf(wrapper: InstanceWrapper): ExternalContextCreator {
+        const moduleKey = wrapper.host?.token ?? '';
+
+        return Object.create(this.externalContextCreator, {
+            getContextModuleKey: {
+                value: (): string => {
+                    return moduleKey;
+                },
+            },
+        }) as ExternalContextCreator;
     }
 
     /** The guards of a route, in the order REST runs them (`GuardsContextCreator`): the global ones, the controller's,

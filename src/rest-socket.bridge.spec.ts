@@ -12,14 +12,20 @@ import {
     type INestApplication,
     Injectable,
     Module,
+    type CallHandler,
+    type NestInterceptor,
     NotFoundException,
     Param,
+    ParseIntPipe,
+    type PipeTransform,
     Post,
     Query,
     Req,
     Res,
     type Type,
     UseGuards,
+    UseInterceptors,
+    UsePipes,
     ValidationPipe,
 } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
@@ -28,10 +34,12 @@ import { Test } from '@nestjs/testing';
 import { type OnGatewayConnection, type OnGatewayInit, WebSocketGateway } from '@nestjs/websockets';
 import { IsString } from 'class-validator';
 import type { AddressInfo } from 'node:net';
+import { map, type Observable } from 'rxjs';
 import type { Namespace, Socket } from 'socket.io';
 import { io, type Socket as ClientSocket } from 'socket.io-client';
 import { refreshCookie } from './refresh-cookie';
 import { RestSocketBridge } from './rest-socket.bridge';
+import { SocketIOBearerPublic } from './socket-io-bearer-public.decorator';
 import { SocketIOBearerController } from './socket-io-bearer.controller';
 import { SocketIOBearer } from './socket-io-bearer.decorator';
 import { SocketIOBearerGuard } from './socket-io-bearer.guard';
@@ -58,27 +66,64 @@ const OPTIONS: ISocketIORestOptions = {
     prefix: '/api',
 };
 
-/** The access tokens of the test application: two valid ones, one refresh — and the empty token, accepted to prove the
- * package never presents it. */
+/** The identity of an access token: two valid ones — and the empty token, accepted to prove the package never presents
+ * it. */
+function accountOf(accessToken: string): { id: string } | null {
+    let user: { id: string } | null = null;
+
+    if (accessToken === TOKEN) {
+        user = { id: 'account-1' };
+    } else if (accessToken === FRESH) {
+        user = { id: 'account-2' };
+    } else if (accessToken === '') {
+        user = { id: 'empty' };
+    }
+
+    return user;
+}
+
+/** The access tokens of the test application, ASYNCHRONOUS — as an application reading its accounts in a database: the
+ * package awaits them. */
 @SocketIOBearer()
 @Injectable()
 class Tokens implements ISocketIOBearer<{ id: string }> {
+    async verify(accessToken: string): Promise<{ id: string } | null> {
+        return accountOf(accessToken);
+    }
+
+    async refresh(refreshToken: string): Promise<string | null> {
+        return refreshToken === REFRESH ? FRESH : null;
+    }
+}
+
+/** The same tokens, synchronous. */
+@SocketIOBearer()
+@Injectable()
+class SyncTokens implements ISocketIOBearer<{ id: string }> {
     verify(accessToken: string): { id: string } | null {
-        let user: { id: string } | null = null;
-
-        if (accessToken === TOKEN) {
-            user = { id: 'account-1' };
-        } else if (accessToken === FRESH) {
-            user = { id: 'account-2' };
-        } else if (accessToken === '') {
-            user = { id: 'empty' };
-        }
-
-        return user;
+        return accountOf(accessToken);
     }
 
     refresh(refreshToken: string): string | null {
         return refreshToken === REFRESH ? FRESH : null;
+    }
+}
+
+/** A pipe of a controller (`@UsePipes`, a class): it trims every string argument. */
+@Injectable()
+class TrimPipe implements PipeTransform {
+    transform(value: unknown): unknown {
+        return typeof value === 'string' ? value.trim() : value;
+    }
+}
+
+/** An interceptor of a controller (`@UseInterceptors`, a class): it stamps the body. */
+@Injectable()
+class StampInterceptor implements NestInterceptor {
+    intercept(_context: ExecutionContext, next: CallHandler): Observable<unknown> {
+        return next.handle().pipe(map((body: unknown) => {
+            return { ...(body as Record<string, unknown>), stamped: true };
+        }));
     }
 }
 
@@ -186,6 +231,41 @@ class OwnedController {
     }
 }
 
+/** The pipes and the interceptor of a controller, a parameter pipe given as a class: the enhancers of REST, resolved
+ * from the module of the controller. */
+@SocketIOEnable()
+@UsePipes(TrimPipe)
+@UseInterceptors(StampInterceptor)
+@Controller('piped')
+class PipedController {
+    @Get(':n')
+    get(@Param('n', ParseIntPipe) n: number, @Query('label') label: string): unknown {
+        return { n, type: typeof n, label };
+    }
+}
+
+/** The login of the application: public, under the bearer guard as `APP_GUARD`. */
+@Controller('login')
+class LoginController {
+    @SocketIOBearerPublic()
+    @Post()
+    @HttpCode(HttpStatus.OK)
+    login(): unknown {
+        return { token: TOKEN };
+    }
+}
+
+/** A controller public as a whole, on the socket too. */
+@SocketIOBearerPublic()
+@SocketIOEnable()
+@Controller('health')
+class HealthController {
+    @Get()
+    health(@Req() request: { user?: unknown }): unknown {
+        return { ok: true, user: request.user ?? null };
+    }
+}
+
 /** The gateway of the application: its namespace, the handshake by the bearer, the bridge's channels at the
  * connection. */
 @WebSocketGateway({ namespace: '/test', transports: ['websocket'] })
@@ -197,11 +277,13 @@ class TestGateway implements OnGatewayInit, OnGatewayConnection {
 
     afterInit(namespace: Namespace): void {
         namespace.use((socket: Socket, next: (error?: Error) => void) => {
-            if (this.bridge.admit(socket) === true) {
-                next();
-            } else {
-                next(new Error('Unauthorized'));
-            }
+            void this.bridge.admit(socket).then((admitted: boolean) => {
+                if (admitted === true) {
+                    next();
+                } else {
+                    next(new Error('Unauthorized'));
+                }
+            });
         });
     }
 
@@ -210,15 +292,15 @@ class TestGateway implements OnGatewayInit, OnGatewayConnection {
     }
 }
 
-/** An application of these controllers — with its bearer or without —, with these options, the bearer guard global. */
-function moduleOf(options: ISocketIORestOptions, controllers: Type[], withBearer = true): Type {
+/** An application of these controllers — with this bearer, or none —, with these options, the bearer guard global. */
+function moduleOf(options: ISocketIORestOptions, controllers: Type[], bearer: Type | null = Tokens): Type {
     @Module({
         imports: [SocketIORestModule.forRoot(options)],
         controllers: [...controllers, SocketIOBearerController],
         providers: [
             TestGateway,
             { provide: APP_GUARD, useClass: SocketIOBearerGuard },
-            ...(withBearer === true ? [Tokens] : []),
+            ...(bearer === null ? [] : [bearer]),
         ],
     })
     class TestModule {
@@ -229,8 +311,8 @@ function moduleOf(options: ISocketIORestOptions, controllers: Type[], withBearer
 
 /** The application started on a free port, its global prefix and pipe set as `main.ts` would; its HTTP base and the
  * URL of its namespace. */
-async function start(options: ISocketIORestOptions, controllers: Type[], withBearer = true): Promise<{ app: INestApplication; base: string; url: string }> {
-    const moduleRef = await Test.createTestingModule({ imports: [moduleOf(options, controllers, withBearer)] }).compile();
+async function start(options: ISocketIORestOptions, controllers: Type[], bearer: Type | null = Tokens): Promise<{ app: INestApplication; base: string; url: string }> {
+    const moduleRef = await Test.createTestingModule({ imports: [moduleOf(options, controllers, bearer)] }).compile();
     const app = moduleRef.createNestApplication({ logger: false });
 
     app.setGlobalPrefix('api');
@@ -303,7 +385,7 @@ describe('RestSocketBridge', () => {
     let url: string;
 
     beforeAll(async () => {
-        ({ app, base, url } = await start(OPTIONS, [ItemsController, KindsController, OwnedController]));
+        ({ app, base, url } = await start(OPTIONS, [ItemsController, KindsController, OwnedController, PipedController, LoginController, HealthController]));
         socket = await connect(url, TOKEN);
     });
 
@@ -317,12 +399,36 @@ describe('RestSocketBridge', () => {
             'delete:/items/:id',
             'get:/cats',
             'get:/dogs',
+            'get:/health',
             'get:/items',
             'get:/items/:id',
             'get:/owned',
             'get:/owned/:id',
+            'get:/piped/:n',
             'post:/items',
         ]);
+    });
+
+    it('runs the pipes and the interceptors of the controller and a parameter pipe given as a class, as REST does', async () => {
+        const expected = { n: 42, type: 'number', label: 'x', stamped: true };
+        const byRest = await rest(`${base}/api/piped/42?label=%20x%20`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+        const refused = await ask(socket, 'get:/piped/:n', { n: 'x', label: 'x' });
+
+        expect(byRest.body).toEqual(expected);
+        expect(await ask(socket, 'get:/piped/:n', { n: '42', label: ' x ' })).toEqual({ statusCode: 200, headers: {}, body: expected });
+        expect(refused.statusCode).toBe(400);
+        expect(refused.body).toMatchObject({ message: 'Validation failed (numeric string is expected)' });
+    });
+
+    it('lets a route marked @SocketIOBearerPublic() through without a token — the login under the guard as APP_GUARD', async () => {
+        const login = await rest(`${base}/api/login`, { method: 'POST' });
+        const health = await rest(`${base}/api/health`);
+
+        expect(login.status).toBe(200);
+        expect(login.body).toEqual({ token: TOKEN });
+        expect(health.status).toBe(200);
+        expect(health.body).toEqual({ ok: true, user: null });
+        expect((await ask(socket, 'get:/health')).body).toEqual({ ok: true, user: null });
     });
 
     it('answers as REST: the status, the headers the route writes, its body; the rest of a GET message is its query', async () => {
@@ -410,12 +516,33 @@ describe('RestSocketBridge', () => {
     });
 
     it('admits no socket when no provider is marked @SocketIOBearer()', async () => {
-        const unguarded = await start(OPTIONS, [ItemsController], false);
+        const unguarded = await start(OPTIONS, [ItemsController], null);
 
         try {
             expect(await admits(unguarded.url, { token: TOKEN })).toBe(false);
         } finally {
             await unguarded.app.close();
+        }
+    });
+
+    it('works the same with a synchronous bearer: admission, adoption, guard, refresh', async () => {
+        const synchronous = await start(OPTIONS, [ItemsController], SyncTokens);
+
+        try {
+            const client = await connect(synchronous.url, TOKEN);
+
+            try {
+                expect(await admits(synchronous.url, { token: 'forged' })).toBe(false);
+                expect(await userOnSocket(client, { id: 'a' })).toBe('account-1');
+                expect(await userOnSocket(client, { id: 'a', [SOCKET_BEARER_FIELD]: FRESH })).toBe('account-2');
+            } finally {
+                client.close();
+            }
+
+            expect((await rest(`${synchronous.base}/api/items/a`, { headers: { Authorization: 'Bearer forged' } })).status).toBe(401);
+            expect((await rest(`${synchronous.base}/api/auth/refresh`, { method: 'POST', headers: { Cookie: `refreshToken=${REFRESH}` } })).body).toEqual({ token: FRESH });
+        } finally {
+            await synchronous.app.close();
         }
     });
 

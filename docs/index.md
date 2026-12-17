@@ -46,7 +46,8 @@ Two parts, usable together or apart:
 | Serve a REST route on the socket too | `@SocketIOEnable()` on its method, or on its controller for all of them |
 | Keep a route HTTP only (a login, the bytes of a file) | leave it unmarked |
 | Serve the channels on a namespace | `bridge.serve(socket)` in `handleConnection` of your gateway |
-| Check the access token on REST | `@UseGuards(SocketIOBearerGuard)` on the controllers; `SocketIOBearerGuard` as `APP_GUARD` only when the application has no public route of its own (it would guard the login) |
+| Check the access token on REST and on the socket | `SocketIOBearerGuard` as `APP_GUARD`, or `@UseGuards(SocketIOBearerGuard)` on some controllers |
+| Keep a route open without a token (the login, a health check) | `@SocketIOBearerPublic()` on its method or its controller |
 | Refresh the access token from a cookie | `SocketIOBearerController` in your module: `POST /auth/refresh`, `POST /auth/logout` |
 | Set the refresh cookie at the login | `refreshCookie(refreshToken, expiresAt)` in your login route |
 | Refuse a socket without a valid token | `bridge.admit(socket)` in the middleware of your gateway |

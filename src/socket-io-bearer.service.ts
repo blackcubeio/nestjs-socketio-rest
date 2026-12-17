@@ -5,7 +5,8 @@ import type { ISocketIOBearer } from './socket-io-rest.interfaces';
 
 /**
  * THE BEARER OF THE APPLICATION, as the package holds it: the provider marked `@SocketIOBearer()`, found once the
- * application is assembled. Without one, nothing verifies: every token is refused.
+ * application is assembled. Without one, nothing verifies: every token is refused. Its answers are awaited: an
+ * application may read its accounts in a database.
  */
 @Injectable()
 export class SocketIOBearerService implements OnApplicationBootstrap {
@@ -46,12 +47,12 @@ export class SocketIOBearerService implements OnApplicationBootstrap {
     }
 
     /** An access token checked by the application: its identity, `null` when it is not valid — or when it throws. */
-    verify(accessToken: string): unknown {
+    async verify(accessToken: string): Promise<unknown> {
         let user: unknown = null;
 
         if (this.bearer !== null && accessToken !== '') {
             try {
-                user = this.bearer.verify(accessToken) ?? null;
+                user = (await this.bearer.verify(accessToken)) ?? null;
             } catch {
                 user = null;
             }
@@ -61,12 +62,12 @@ export class SocketIOBearerService implements OnApplicationBootstrap {
     }
 
     /** A new access token made by the application from a refresh token, `null` when refused — or when it throws. */
-    refresh(refreshToken: string): string | null {
+    async refresh(refreshToken: string): Promise<string | null> {
         let token: string | null = null;
 
         if (this.bearer !== null && refreshToken !== '') {
             try {
-                token = this.bearer.refresh(refreshToken) ?? null;
+                token = (await this.bearer.refresh(refreshToken)) ?? null;
             } catch {
                 token = null;
             }
