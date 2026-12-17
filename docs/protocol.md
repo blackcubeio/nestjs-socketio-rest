@@ -8,7 +8,7 @@ What a client sends and receives. `@blackcube/aurelia-api` speaks it; any Socket
 |---|---|
 | Handshake | `auth: { token }` — the access token; refused: `connect_error`, its `message` the one of the error the gateway gives to `next` (`'Unauthorized'`) |
 | Channel | `<verb>:<path>`: the HTTP method in lowercase, the REST path template without its prefix — `get:/items/:id` |
-| Message | an object: the path parameters (`id`), and the rest — the query of a `GET` or a `DELETE`, the body otherwise |
+| Message | an object: the path parameters (`id`), and the rest — the query of a `GET`, the body otherwise |
 | `__bearerToken` | optional, in the message: a freshly refreshed access token, adopted by the socket |
 | Answer | the ack: `{ "statusCode": 200, "headers": {}, "body": … }` |
 

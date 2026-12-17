@@ -197,6 +197,11 @@ class ItemsController {
     delete(): void {
         return undefined;
     }
+
+    @Delete(':id/tags/:tag')
+    untag(@Param() params: Record<string, unknown>, @Body() body: Record<string, unknown>, @Query() query: Record<string, unknown>): unknown {
+        return { params, body, query };
+    }
 }
 
 /** Marked on one method: that route only — declared on two paths. */
@@ -397,6 +402,7 @@ describe('RestSocketBridge', () => {
     it('serves the marked routes — every route of a marked controller, a marked method only, each path of a route', () => {
         expect([...app.get(RestSocketBridge).channels].sort()).toEqual([
             'delete:/items/:id',
+            'delete:/items/:id/tags/:tag',
             'get:/cats',
             'get:/dogs',
             'get:/health',
@@ -462,6 +468,18 @@ describe('RestSocketBridge', () => {
 
     it('answers the status the route declares (@HttpCode)', async () => {
         expect((await ask(socket, 'delete:/items/:id', { id: 'a' })).statusCode).toBe(204);
+    });
+
+    it('carries the rest of a DELETE as its body, as REST does', async () => {
+        const expected = { params: { id: 'a', tag: 't' }, body: { reason: 'x' }, query: {} };
+        const byRest = await rest(`${base}/api/items/a/tags/t`, {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+            body: JSON.stringify({ reason: 'x' }),
+        });
+
+        expect(byRest.body).toEqual(expected);
+        expect((await ask(socket, 'delete:/items/:id/tags/:tag', { id: 'a', tag: 't', reason: 'x' })).body).toEqual(expected);
     });
 
     it('takes the reserved bearer field out of the message — it reaches neither the body (the strict pipe would refuse it) nor the query', async () => {
