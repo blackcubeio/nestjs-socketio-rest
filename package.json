@@ -16,7 +16,9 @@
         }
     },
     "files": [
-        "dist"
+        "dist",
+        "docs",
+        "llm-doc"
     ],
     "devDependencies": {
         "@nestjs/common": "^12.1.3",

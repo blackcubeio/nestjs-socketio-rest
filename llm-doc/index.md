@@ -32,7 +32,7 @@ the refresh cookie.
 - Guards: global (`ApplicationConfig`, `APP_GUARD` included), then controller, then method (`:400-406`). A guard class of `@UseGuards` is taken from the module of the controller; absent there, the application does not start (`:410-428`). `false` → 403 `Forbidden resource` (`:288-294`).
 - Pipes and interceptors — global, `@UsePipes` / `@UseInterceptors` of the controller and of the method, parameter pipes, as classes or instances — are resolved from the module of the controller (`contextCreatorOf`, `:386-396`), as on REST.
 - Exception filters do not run on the socket (`{ guards: false, interceptors: true, filters: false }`, `:358`): a failure is `options.errorOf` or the default (`:254`, `:91-111`); 5xx are logged with their stack (`:256-258`).
-- Path parameter: string or number → `String(value)`, anything else → `''` (`:313`). The rest is the query for GET/DELETE, the body otherwise (`:333-334`).
+- Path parameter: string or number → `String(value)`, anything else → `''` (`:313`). The rest is the query for GET, the body otherwise (DELETE included) (`:333-334`).
 - `headersOf` names are lowercased (`:317-319`); the token of the socket replaces an `authorization` given there (`:321-324`).
 - `__bearerToken` is always taken out of the message (`:308`); when valid it is adopted BEFORE the message is served — awaited (`:241`, `:266-272`); refused, the current token stays.
 - `verify` and `refresh` may be synchronous or return a Promise: the package awaits them (`src/socket-io-bearer.service.ts:55`, `:70`). A throw or a rejection is a refusal. The empty token is never given to `verify` (`:53`, `src/rest-socket.bridge.ts:276`).

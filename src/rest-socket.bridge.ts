@@ -294,13 +294,13 @@ export class RestSocketBridge implements OnApplicationBootstrap {
     }
 
     /** The message as REST would have received it: its path parameters taken out (a parameter of the wrong form is an
-     * empty one) and put in its path, the rest the query of a GET or a DELETE, the body otherwise; the headers of the
-     * socket, and its token as `Authorization: Bearer`. */
+     * empty one) and put in its path, the rest the query of a GET, the body otherwise (a DELETE carries a body, as in
+     * REST); the headers of the socket, and its token as `Authorization: Bearer`. */
     private requestOf(route: IRestSocketRoute, socket: Socket, message: unknown): IRestSocketRequest {
         const rest: Record<string, unknown> = { ...(typeof message === 'object' && message !== null ? message : {}) };
         const params: Record<string, string> = {};
         const headers: Record<string, string | undefined> = {};
-        const isQuery = route.verb === 'get' || route.verb === 'delete';
+        const isQuery = route.verb === 'get';
         const token = this.tokens.get(socket);
 
         // The reserved field of a refreshed token, already adopted: kept out of the query and the body, it is not a REST

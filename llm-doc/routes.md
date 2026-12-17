@@ -30,8 +30,8 @@ message that is a function is taken as the ack (`:224`); without an ack the answ
 | `method` | the verb in uppercase |
 | `path` | `options.prefix` + the path, `:name` replaced by `encodeURIComponent(param)` |
 | `params` | each `:name` of the path taken out of the message; string or number → string, anything else → `''` |
-| `query` | the rest of the message for GET and DELETE, `{}` otherwise |
-| `body` | the rest of the message for POST, PUT, PATCH, `{}` otherwise |
+| `query` | the rest of the message for GET, `{}` otherwise |
+| `body` | the rest of the message for POST, PUT, PATCH, DELETE, `{}` otherwise |
 | `headers` | `options.headersOf(socket)` with lowercased names, then `authorization: Bearer <token of the socket>` when the socket has one |
 | `user` | free; `SocketIOBearerGuard` sets it |
 

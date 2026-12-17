@@ -151,7 +151,7 @@ too: the global ones (`main.ts`, `APP_PIPE`, `APP_INTERCEPTOR`), the controller'
 |---|---|
 | Channel | `<verb>:<path>`: the HTTP method in lowercase, the REST path template without its prefix — `get:/items/:id` |
 | Handshake | `auth: { token }` — the access token, checked by `admit` |
-| Message | an object: the path parameters (`id`) and the rest — the query of a `GET` or a `DELETE`, the body otherwise; `__bearerToken` (a refreshed access token) is adopted and taken out |
+| Message | an object: the path parameters (`id`) and the rest — the query of a `GET`, the body otherwise; `__bearerToken` (a refreshed access token) is adopted and taken out |
 | Answer | the ack, as an HTTP response: `{ "statusCode": 200, "headers": {}, "body": … }`; the headers a route writes (`@Res({ passthrough: true })`) are in `headers` |
 
 A route declared on several paths answers each of their channels. Two routes on the same channel: the application does
