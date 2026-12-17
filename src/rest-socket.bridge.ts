@@ -6,6 +6,7 @@ import { FORBIDDEN_MESSAGE } from '@nestjs/core/guards/constants';
 import { GuardsConsumer } from '@nestjs/core/guards/guards-consumer';
 import type { InstanceWrapper } from '@nestjs/core/injector/instance-wrapper';
 import type { Socket } from 'socket.io';
+import { SocketIOBearerService } from './socket-io-bearer.service';
 import { SOCKET_IO_ENABLE_KEY } from './socket-io-enable.decorator';
 import { type ISocketIORestOptions, type ISocketIORestResponse, SOCKET_BEARER_FIELD, SOCKET_IO_REST_OPTIONS } from './socket-io-rest.interfaces';
 
@@ -132,11 +133,17 @@ function segmentsOf(declared: string | string[] | undefined): string[] {
  *
  * The channels are bound on each socket by the gateway of the application (`serve`, at its connection), ONE listener
  * per channel (`socket.on`): they go through the middlewares of the socket (`socket.use`) — `onAny` would not.
+ *
+ * THE BEARER: with a provider marked `@SocketIOBearer()`, the gateway admits a socket by `admit` (the token of its
+ * handshake, checked and kept), each message presents that token as `Authorization: Bearer`, and a refreshed one
+ * (`SOCKET_BEARER_FIELD`) is adopted, when valid, before the message is served.
  */
 @Injectable()
 export class RestSocketBridge implements OnApplicationBootstrap {
     private readonly logger = new Logger(RestSocketBridge.name);
     private readonly guardsConsumer = new GuardsConsumer();
+    /** The token each socket presents: the one of its handshake, then the last refreshed one it adopted. */
+    private readonly tokens = new WeakMap<Socket, string>();
     private routes: IRestSocketRoute[] = [];
 
     constructor(
@@ -145,6 +152,7 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         private readonly reflector: Reflector,
         private readonly externalContextCreator: ExternalContextCreator,
         private readonly applicationConfig: ApplicationConfig,
+        private readonly bearerService: SocketIOBearerService,
         @Inject(SOCKET_IO_REST_OPTIONS) private readonly options: ISocketIORestOptions,
     ) {
     }
@@ -188,6 +196,26 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         this.logger.log(`${routes.length} channels served: ${channels.join(', ')}`);
     }
 
+    /**
+     * THE HANDSHAKE OF A SOCKET, for the middleware of the gateway (`server.use`): the token of its `auth` (`{ token }`)
+     * checked by the bearer and, when valid, kept with its identity (`socket.data.user`). `false` — the middleware
+     * refuses the socket — when the token is absent or not valid, and when no provider is marked `@SocketIOBearer()`: a
+     * token nobody can check admits nobody.
+     */
+    admit(socket: Socket): boolean {
+        const auth = socket.handshake.auth as { token?: unknown } | undefined;
+        const token = typeof auth?.token === 'string' ? auth.token : '';
+        let admitted = false;
+
+        if (this.bearerService.enabled === false) {
+            this.logger.error(`${socket.id} : refused — admit without a provider marked @SocketIOBearer()`);
+        } else {
+            admitted = this.adopt(socket, token);
+        }
+
+        return admitted;
+    }
+
     /** The channels of the routes bound on a socket just connected. */
     serve(socket: Socket): void {
         for (const route of this.routes) {
@@ -209,6 +237,8 @@ export class RestSocketBridge implements OnApplicationBootstrap {
     /** The REST method called with the request made of the message, once its guards let it through; its answer —
      * `MapOutputToSocketIO` —, or the answer of its failure. */
     private async responseOf(route: IRestSocketRoute, socket: Socket, message: unknown): Promise<ISocketIORestResponse> {
+        this.adoptRefreshed(route, socket, message);
+
         const request = this.requestOf(route, socket, message);
         const response = new RestSocketResponse();
         let answer: ISocketIORestResponse;
@@ -230,6 +260,28 @@ export class RestSocketBridge implements OnApplicationBootstrap {
         return answer;
     }
 
+    /** The refreshed token a message carries (`SOCKET_BEARER_FIELD`), adopted BEFORE the message is served, so this
+     * message already presents it; refused, the current token stays. */
+    private adoptRefreshed(route: IRestSocketRoute, socket: Socket, message: unknown): void {
+        const refreshed = typeof message === 'object' && message !== null ? (message as Record<string, unknown>)[SOCKET_BEARER_FIELD] : undefined;
+
+        if (typeof refreshed === 'string' && refreshed !== '' && this.bearerService.enabled === true && this.adopt(socket, refreshed) === false) {
+            this.logger.warn(`${route.channel} : ${SOCKET_BEARER_FIELD} refused on ${socket.id} — current token kept`);
+        }
+    }
+
+    /** A token checked by the bearer and, when valid, kept on the socket with its identity. */
+    private adopt(socket: Socket, token: string): boolean {
+        const user = token === '' ? null : this.bearerService.verify(token);
+
+        if (user !== null) {
+            this.tokens.set(socket, token);
+            socket.data.user = user;
+        }
+
+        return user !== null;
+    }
+
     /** The guards of the route, as REST runs them (`GuardsConsumer`, the context of the request and the response): the
      * first to refuse answers — by its own exception, or by the 403 of a `false`. */
     private async activate(route: IRestSocketRoute, request: IRestSocketRequest, response: RestSocketResponse): Promise<void> {
@@ -241,15 +293,17 @@ export class RestSocketBridge implements OnApplicationBootstrap {
     }
 
     /** The message as REST would have received it: its path parameters taken out (a parameter of the wrong form is an
-     * empty one) and put in its path, the rest the query of a GET or a DELETE, the body otherwise. */
+     * empty one) and put in its path, the rest the query of a GET or a DELETE, the body otherwise; the headers of the
+     * socket, and its token as `Authorization: Bearer`. */
     private requestOf(route: IRestSocketRoute, socket: Socket, message: unknown): IRestSocketRequest {
         const rest: Record<string, unknown> = { ...(typeof message === 'object' && message !== null ? message : {}) };
         const params: Record<string, string> = {};
         const headers: Record<string, string | undefined> = {};
         const isQuery = route.verb === 'get' || route.verb === 'delete';
+        const token = this.tokens.get(socket);
 
-        // A reserved field a gateway may have read from the packet to adopt a freshly refreshed token: kept out of the
-        // query and the body, it is not a REST parameter.
+        // The reserved field of a refreshed token, already adopted: kept out of the query and the body, it is not a REST
+        // parameter.
         delete rest[SOCKET_BEARER_FIELD];
 
         for (const name of route.names) {
@@ -261,6 +315,11 @@ export class RestSocketBridge implements OnApplicationBootstrap {
 
         for (const [name, value] of Object.entries(this.options.headersOf?.(socket) ?? {})) {
             headers[name.toLowerCase()] = value;
+        }
+
+        // The token of the socket replaces an `authorization` of `headersOf`: the bearer of the socket is the one checked.
+        if (token !== undefined) {
+            headers.authorization = `Bearer ${token}`;
         }
 
         return {
