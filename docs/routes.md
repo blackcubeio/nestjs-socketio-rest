@@ -24,7 +24,7 @@ A message is an object. The bridge makes of it the request the REST route would 
 |---|---|
 | `params` | the fields named by the path (`:id`); a string or a number, as a string; anything else, `''` |
 | `path` | `prefix` + the path, its parameters URI-encoded: `/api/items/a` |
-| `query` | the other fields, for `GET` |
+| `query` | the other fields, for `GET`, as they are (a list, an object stay one) |
 | `body` | the other fields, for `POST`, `PUT`, `PATCH`, `DELETE` |
 | `headers` | `headersOf(socket)`, names in lowercase, then `authorization: Bearer <token of the socket>` |
 | `method` | the verb in uppercase |
