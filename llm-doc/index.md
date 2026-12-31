@@ -19,7 +19,7 @@ the refresh cookie.
 | Constants | `SOCKET_BEARER_FIELD = '__bearerToken'`, `REFRESH_COOKIE = 'refreshToken'`, `SOCKET_IO_REST_OPTIONS` |
 | Types | `ISocketIOBearer<TUser>`, `ISocketIORestOptions`, `ISocketIORestResponse<T>` |
 | Not exported | `SocketIOBearerService` (injectable: the module exports it), the cookie readers |
-| Requires | peers `@nestjs/common` ^12.1.3, `@nestjs/core` ^12.1.3, `socket.io` ^4.8.4 (`package.json:44-48`); the gateway needs `@nestjs/websockets`, `@nestjs/platform-socket.io` |
+| Requires | peers `@nestjs/common` ^12.1.3, `@nestjs/core` ^12.1.3, `socket.io` ^4.8.4 (`package.json:62-66`); the gateway needs `@nestjs/websockets`, `@nestjs/platform-socket.io` |
 | Rust counterpart | `axum-socketio-rest` (crates.io): same protocol, same answers |
 | Client | `@blackcube/aurelia-api` (`AuthCodec`, `AuthReconnectCodec`) |
 | License | BSD-3-Clause |

@@ -62,7 +62,7 @@ handleConnection(socket: Socket): void {
 
 ## Build
 
-| Script (`package.json:49-55`) | Does |
+| Script (`package.json:67-73`) | Does |
 |---|---|
 | `npm run build` | `rimraf ./dist`, `tsc --emitDeclarationOnly`, `rollup -c`: `dist/index.cjs`, `dist/index.es.js`, `dist/types/` |
 | `npm test` | Jest in ES-module mode (`node --experimental-vm-modules`) |
